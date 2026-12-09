@@ -9,6 +9,7 @@ A [KOReader](https://github.com/koreader/koreader) plugin and a small helper tha
 - **Mousepad mode:** slide to move the cursor, like a laptop touchpad.
 - **Tablet mode:** the Kindle's screen maps to your whole PC screen.
 - **Tap to click**, double tap to double-click, tap-then-slide to drag.
+- **Charge limit** (USB only, on by default): while a session runs, charging pauses at 80% and resumes at 40%, so a Kindle left plugged in doesn't sit full.
 - On-screen **EXIT** bar. Unplugging or pressing the power button also exits and restores normal USB.
 - Nothing starts at boot and nothing is installed into the system. A reboot returns the Kindle to stock USB.
 
@@ -24,7 +25,7 @@ A [KOReader](https://github.com/koreader/koreader) plugin and a small helper tha
 
 Verified on hardware: USB detection, cursor control from real touches in tablet mode, and automatic restore on unplug and on the power button.
 
-**Not yet verified on hardware:** Mousepad mode and tap-to-click (tested on a PC only). macOS and Linux hosts are untested.
+**Not yet verified on hardware:** Mousepad mode, tap-to-click and the charge limit (tested on a PC only). macOS and Linux hosts are untested.
 
 Other Kindle models will probably need changes: the scripts expect the `mtu3` USB controller, a stock `usb_f_fs.ko` module, the stock `g_mass_storage` gadget and a 1236x1648 touch panel.
 
@@ -57,7 +58,7 @@ ssh -p 2222 root@KINDLE_IP "chmod +x /tmp/kusbtab; sh /tmp/setup.sh preflight"
 If preflight passes, run these **one at a time** on the Kindle, checking each succeeds:
 
 ```sh
-sh /tmp/setup.sh deadman       # safety timer: restores stock USB after 10 minutes
+sh /tmp/setup.sh deadman       # safety timer: restores stock USB after 10 minutes unless a session is running
 sh /tmp/setup.sh configfs
 sh /tmp/setup.sh ffsmod
 sh /tmp/setup.sh stockout
@@ -72,9 +73,13 @@ Then:
 2. In KOReader open **Tools → USB tablet mode** and pick **Mousepad** or **Tablet**.
 3. When done, tap **EXIT** and unplug.
 
-The safety timer ends the session after 10 minutes. `/tmp` is cleared on reboot, so copy the files again afterwards.
+The plugin keeps resetting the safety timer while a session is running and connected, so you are not cut off. If KOReader hangs or the connection drops, it restores stock USB within 10 minutes. `/tmp` is cleared on reboot, so copy the files again afterwards.
 
 To undo everything at any point: `sh /tmp/restore.sh`.
+
+## Charge limit
+
+Toggle **Charge limit (USB only)** in the **USB tablet mode** menu. It only acts while a session is running. Charging is switched back on when you exit or unplug, and a reboot resets it. Wireless (Qi) charging is not affected.
 
 ## How it works
 
@@ -93,6 +98,7 @@ cd helper
 make            # static ARM binary: build/kusbtab
 make check      # unit tests
 make fifotest   # touch pipe tests
+bash tests/charge_test.sh .   # charge limit and safety timer
 ```
 
 ## Uninstall

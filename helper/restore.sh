@@ -15,6 +15,17 @@
 #   7. load the stock gadget, ONLY while no cable is attached (waits <= 60 s),
 #      only when no configfs gadget is left, and check it really got the UDC
 #   8. stop the dead-man timer (only after step 7 succeeded)
+# Charging (round 9, the plugin's USB-only charge limit may have paused it):
+#   If the plugin's pause marker /tmp/kusbtab.charge_paused exists, "1" is
+#   written to bd71827_bat/charging and the marker removed: first thing
+#   (before the lock, so also when another restore runs) and again after
+#   step 1 (helper gone). Without the marker the switch is left alone: the
+#   driver's thermal cooling device also clears CHG_EN, and that pause must
+#   not be overridden. The plugin writes the marker BEFORE it ever writes 0.
+#   A missing switch file is skipped. The switch is NOT a cable sign: the
+#   driver shows "charging" as (DCIN detect && CHG_EN), i.e. 0 with no
+#   charger, and DCIN detect is what bd71827_ac/online already shows.
+#   --arm-deadman and --feed-deadman never touch charging.
 # If step 7 cannot be done (cable still in, gadget dir left, modprobe failed)
 # it exits 1 and leaves a FRESH 300 s dead-man timer, so restore is retried
 # by itself later (e.g. once the cable is out).
@@ -24,6 +35,17 @@
 #   sh /tmp/restore.sh --arm-deadman [SECONDS]   (used by "setup.sh deadman")
 #       stop the current dead-man timer (if any) and start a fresh one that
 #       runs this script after SECONDS (default 600). Restores nothing.
+#   sh /tmp/restore.sh --feed-deadman [SECONDS]  (used by the KOReader plugin)
+#       like --arm-deadman, but ONLY if a live dead-man timer already runs,
+#       no live restore holds the lock, the UDC state is exactly
+#       "configured" and a kusbtab process (pid file + comm) runs. Otherwise
+#       it changes nothing and exits 1. Never takes the restore lock. After
+#       re-arming it checks again; if a restore now holds the lock, or the
+#       helper AND the gadget dir are both gone (a restore finished), it
+#       stops the timer it just started.
+#
+# Marker for the plugin (it pauses charging / feeds the dead-man only with a
+# restore.sh that has it): usbtablet-charge-v2
 #
 # MANUAL OVERRIDE (off by default):
 #   FORCE_STOCK=1 sh /tmp/restore.sh
@@ -65,6 +87,9 @@ PIDF=$T/kusbtab.pid
 DEADF=$T/kusbtab.deadman.pid
 LOG=$T/restore.log
 RETRY_SECS=300              # dead-man left behind when restore must give up
+CHG=$SYS/sys/class/power_supply/bd71827_bat/charging   # charger on/off switch
+CHGM=$T/kusbtab.charge_paused   # the plugin's "I paused charging" marker
+OUT_NEEDED=2                # "cable out" readings in a row (1 s apart) before modprobe
 ME=$(basename "$0")         # "restore.sh": how a live restore is recognized
 SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$ME
 WHO=${1:-manual}            # who called us: manual / kusbtab / deadman
@@ -171,6 +196,60 @@ if [ "$1" = "--arm-deadman" ]; then
 	exit 0
 fi
 
+# ---------------------------------------------------- --feed-deadman mode ---
+# The KOReader plugin calls this every few minutes while a tablet session is
+# really in use, so a long session is not ended by the 600 s dead-man. Every
+# condition must hold, or nothing changes. A dead KOReader, a hung KOReader
+# (no more feeding), an unplug, a dead helper or a PC that suspends the bus
+# (UDC not "configured") all leave the running timer to fire as before.
+if [ "$1" = "--feed-deadman" ]; then
+	WHO=feed-deadman
+	secs=${2:-600}
+	case "$secs" in ''|*[!0-9]*) say "ERROR: bad seconds '$secs'"; exit 2 ;; esac
+	d=$(cat "$DEADF" 2>/dev/null)
+	is_deadman "$d" || { say "no live dead-man timer: not feeding"; exit 1; }
+	o=$(cat "$LOCK/pid" 2>/dev/null)
+	if [ -d "$LOCK" ] && { [ -z "$o" ] || pid_cmd_has "$o" "$ME"; }; then
+		say "a restore is running (lock $LOCK): not feeding"; exit 1
+	fi
+	st=$(cat "$SYS"/sys/class/udc/*/state 2>/dev/null | head -n 1)
+	[ "$st" = "configured" ] || { say "UDC state '$st' is not 'configured': not feeding"; exit 1; }
+	helper_up() {
+		h=$(cat "$PIDF" 2>/dev/null)
+		[ -n "$h" ] && kill -0 "$h" 2>/dev/null && [ "$(cat "/proc/$h/comm" 2>/dev/null)" = kusbtab ]
+	}
+	helper_up || { say "no running kusbtab (pid file '$h'): not feeding"; exit 1; }
+	rearm_deadman "$secs" || exit 1
+	# A restore may have started or finished while we re-armed. Then this
+	# fresh timer must not outlive it. (Helper gone but gadget still there:
+	# keep the timer, it is what restores then.)
+	o=$(cat "$LOCK/pid" 2>/dev/null)
+	if [ -d "$LOCK" ] && { [ -z "$o" ] || pid_cmd_has "$o" "$ME"; }; then
+		say "a restore started meanwhile: stopping the timer just armed"; stop_deadman; exit 1
+	fi
+	if ! helper_up && [ ! -d "$G" ]; then
+		say "helper and gadget gone meanwhile (a restore finished): stopping the timer just armed"; stop_deadman; exit 1
+	fi
+	exit 0
+fi
+
+# ---- charging back on (before anything else, and again after step 1) ----
+# Only if the plugin's marker says it paused charging (it writes the marker
+# BEFORE writing 0). Then "1" is written and the marker removed. A missing
+# switch file (other model, PC test without a fake one) is skipped.
+charge_on() {
+	[ -e "$CHGM" ] || return 0
+	if [ ! -f "$CHG" ]; then rm -f "$CHGM"; return 0; fi
+	if { echo 1 > "$CHG"; } 2>/dev/null; then
+		rm -f "$CHGM"
+		say "charging switched back on ($1; the plugin had paused it)"
+	else
+		say "WARNING: could not write 1 to $CHG ($1); marker $CHGM kept"
+	fi
+	return 0
+}
+charge_on "restore start"
+
 case "$(cd "$(dirname "$0")" 2>/dev/null && pwd)" in
 	/tmp) ;;
 	*) say "warning: not running from /tmp (continuing anyway)" ;;
@@ -242,6 +321,10 @@ if [ -p "$FIFO" ] && [ ! -L "$FIFO" ]; then
 	if rm -f "$FIFO"; then say "removed $FIFO"; else say "WARNING: rm $FIFO failed"; fi
 fi
 
+# ---- 1c. charging on again: the helper and its FIFO are gone now, so the
+# plugin can no longer pause it (it re-checks both right after every pause)
+charge_on "helper stopped"
+
 # ---- 2. unbind the gadget from the UDC (usually already done by step 1) ----
 if [ -d "$G" ]; then
 	udc=$(cat "$G/UDC" 2>/dev/null)
@@ -296,6 +379,11 @@ say "preventScreenSaver left as is"
 #   - battery status is "Charging" or "Full"
 # (with no gadget bound the UDC state may not reflect the cable at all, and
 # the battery may say "Not charging"/"Discharging" with a cable in.)
+# "Out" must be read OUT_NEEDED times in a row, 1 s apart.
+# The charging switch bd71827_bat/charging is deliberately NOT used: the
+# bd71827 driver shows it as (DCIN detect && CHG_EN), so it reads 0 with no
+# charger, and its DCIN part is the same live bit bd71827_ac/online shows.
+# A paused charger (CHG_EN 0) leaves bd71827_ac/online at 1 with a cable in.
 # setup.sh has the same check (cable_out); keep the two in step.
 cable_attached() {
 	st=$(cat "$SYS"/sys/class/udc/*/state 2>/dev/null | head -n 1)
@@ -344,13 +432,27 @@ else
 	if [ "$FORCE_STOCK" = "1" ]; then
 		say "FORCE_STOCK=1: cable check SKIPPED on request (UDC '$(cat "$SYS"/sys/class/udc/*/state 2>/dev/null | head -n 1)')"
 	else
-		n=0
-		while cable_attached && [ $n -lt "$CABLE_WAIT" ]; do
-			[ $n -eq 0 ] && say "cable seems attached (UDC '$st', charger online '$ac', battery '$bs'): UNPLUG IT. Waiting up to $CABLE_WAIT s"
+		# "Out" must be read OUT_NEEDED times in a row, 1 s apart. A run of
+		# "out" readings is always allowed to finish (even past CABLE_WAIT);
+		# the timeout only ends waiting while it reads "attached".
+		need=$OUT_NEEDED
+		n=0; good=0; told=0
+		while :; do
+			if cable_attached; then
+				good=0
+				if [ $told = 0 ]; then
+					told=1
+					say "cable seems attached (UDC '$st', charger online '$ac', battery '$bs'): UNPLUG IT. Waiting up to $CABLE_WAIT s"
+				fi
+			else
+				good=$((good + 1))
+				[ $good -ge $need ] && break
+			fi
+			[ $good -eq 0 ] && [ $n -ge "$CABLE_WAIT" ] && break
 			sleep 1
 			n=$((n + 1))
 		done
-		if cable_attached; then
+		if [ $good -lt $need ]; then
 			give_up "cable still attached after $CABLE_WAIT s (UDC '$st', charger online '$ac', battery '$bs'). Stock gadget NOT loaded."
 		fi
 	fi

@@ -6,7 +6,7 @@ The FIFO is real; the reader is the native kusbtab --selftest --touch-src
 (started by the shell script), whose printed coordinates the script checks.
 
 usage: luajit usbtablet_test.lua PLUGIN_DIR WORKDIR SCENARIO
-  SCENARIO = main | modes | gone | refuse | eagain
+  SCENARIO = main | modes | gone | refuse | eagain | charge
 ]]
 local PLUGIN_DIR, W, SCEN = arg[1], arg[2], arg[3]
 local ffi = require("ffi")
@@ -78,8 +78,23 @@ package.preload["libs/libkoreader-lfs"] = function()
     return {
         attributes = function(p, what) assert(what == "mode"); return mode(p, true) end,
         symlinkattributes = function(p, what) assert(what == "mode"); return mode(p, false) end,
+        dir = function(p)
+            if not t("-d", p) then error("cannot open " .. p) end
+            local names = {}
+            local f = io.popen("ls -a '" .. p .. "'")
+            for l in f:lines() do names[#names + 1] = l end
+            f:close()
+            local i = 0
+            return function() i = i + 1; return names[i] end, nil
+        end,
     }
 end
+-- KOReader's global settings object (nilOrTrue / saveSetting)
+G_reader_settings = {
+    data = {},
+    nilOrTrue = function(self, k) return self.data[k] == nil or self.data[k] == true end,
+    saveSetting = function(self, k, v) self.data[k] = v end,
+}
 
 -- Input: a class with KOReader's handler names; inhibitInput is the touch part
 -- of KOReader's Input:inhibitInput (frontend/device/input.lua v2026.07.1).
@@ -194,6 +209,11 @@ KA = T.keepaliveTick
 assert(type(KA) == "function")
 CFG.fifo = W .. "/kusbtab.fifo"
 CFG.restore = W .. "/restore.sh"
+-- charge limit: a fake sysfs below W/sys (absent = no charger, never pauses)
+CFG.sys = W .. "/sys"
+CFG.pidfile = W .. "/kusbtab.pid"
+CFG.restore_lock = W .. "/kusbtab.restore.lock"
+CFG.charge_marker = W .. "/usbtablet.charge_paused"
 
 -- two instances, like the reader and the file manager
 local menu_items = {}
@@ -230,7 +250,7 @@ local function up(slot) return { ev(EV_ABS, SLOT, slot), ev(EV_ABS, TID, -1), ev
 
 local function restore_runs()
     local f = io.open(W .. "/restore.marker"); if not f then return 0 end
-    local n = 0; for _ in f:lines() do n = n + 1 end; f:close(); return n
+    local n = 0; for l in f:lines() do if l:find("^ran koplugin") then n = n + 1 end end; f:close(); return n
 end
 -- round 8: the menu entry is a submenu: [1] Start: Mousepad, [2] Start: Tablet
 local function start_tablet(mode)
@@ -253,9 +273,10 @@ if SCEN == "main" then
     chk(menu_items.usb_tablet ~= nil and menu_items.usb_tablet.text == "USB tablet mode", "menu entry 'USB tablet mode' registered")
     local sub = menu_items.usb_tablet.sub_item_table
     chk(menu_items.usb_tablet.sorting_hint == "tools", "menu entry at the root of the Tools tab (sorting_hint 'tools')")
-    chk(type(sub) == "table" and #sub == 2 and sub[1].text == "Start: Mousepad" and sub[2].text == "Start: Tablet"
-        and type(sub[1].callback) == "function" and type(sub[2].callback) == "function" and sub[1].checked_func == nil,
-        "submenu: Start: Mousepad, Start: Tablet")
+    chk(type(sub) == "table" and #sub == 3 and sub[1].text == "Start: Mousepad" and sub[2].text == "Start: Tablet"
+        and type(sub[1].callback) == "function" and type(sub[2].callback) == "function"
+        and sub[1].checked_func == nil and sub[2].checked_func == nil,
+        "submenu: Start: Mousepad, Start: Tablet (no checked_func: the menu closes before start)")
 
     -- rotation refused
     rotation = 1
@@ -554,6 +575,227 @@ if SCEN == "eagain" then
     chk(dt < 2, string.format("eagain: never blocked (%.2f s for 3000 frames)", dt))
     feed(up(0))
     T.stop("close")
+end
+
+if SCEN == "charge" then
+    -- reader: a native kusbtab --selftest copied as "kusbtab" (comm), its pid
+    -- in W/kusbtab.pid; W/restore_c.sh carries the round-9 marker and only
+    -- records its first argument. A fake sysfs below W/sys.
+    CFG.restore = W .. "/restore_c.sh"
+    CFG.charge_check_s = 3600            -- ticks are driven by hand below
+    local PS = W .. "/sys/sys/class/power_supply/"
+    local SW = PS .. "bd71827_bat/charging"
+    CFG.charge_marker_tmp = W .. "/kusbtab.charge_paused"
+    CFG.deadman_pidfile = W .. "/kusbtab.deadman.pid"    -- the shell starts a fake timer
+    local raw_open = io.open
+    local function put(p, v)
+        os.execute("mkdir -p '" .. p:match("^(.*)/[^/]*$") .. "'")
+        local f = assert(raw_open(p, "w")); f:write(v .. "\n"); f:close()
+    end
+    -- get(SW) returns the raw file = CHG_EN as last written
+    local function get(p) local f = raw_open(p); if not f then return nil end
+        local s = f:read("*a"); f:close(); return (s:gsub("%s+$", "")) end
+    local function exists(p) local f = raw_open(p); if f then f:close() end; return f ~= nil end
+    -- The driver shows "charging" as (DCIN detect && CHG_EN): the plugin's
+    -- READS of the switch see ac/online AND the raw file; writes set CHG_EN.
+    io.open = function(p, m)
+        if p == SW and (m == nil or m == "r") then
+            local en = get(SW)
+            if en == nil then return nil end
+            local t = io.tmpfile()
+            t:write((get(PS .. "bd71827_ac/online") == "1" and en == "1") and "1\n" or "0\n")
+            t:seek("set")
+            return t
+        end
+        return raw_open(p, m)
+    end
+    local tmarker = CFG.charge_marker_tmp
+    local function cap(v) put(PS .. "bd71827_bat/capacity", tostring(v)) end
+    local function sys(pct, ac, qi, sw, udc)
+        cap(pct); put(PS .. "bd71827_ac/online", ac); put(PS .. "Wireless/online", qi)
+        if sw then put(SW, sw) end
+        put(W .. "/sys/sys/class/udc/11211000.usb/state", udc or "configured")
+    end
+    local tick = T.chargeTick
+    local marker = CFG.charge_marker
+    local function feeds()
+        local f = io.open(W .. "/restore.marker"); if not f then return 0 end
+        local n = 0; for l in f:lines() do if l:find("^ran %-%-feed%-deadman") then n = n + 1 end end
+        f:close(); return n
+    end
+
+    -- 1. the hysteresis itself (pure)
+    local want = T.chargeWant
+    chk(want(false, 79, true, false, true) == false, "want: 79 % on USB: charge")
+    chk(want(false, 80, true, false, true) == true, "want: 80 % on USB: pause")
+    chk(want(false, 95, false, false, true) == false, "want: 95 % but not USB: never pause")
+    chk(want(true, 60, false, false, true) == true, "want: paused, 60 %, charger flag gone: stay paused")
+    chk(want(true, 41, true, false, true) == true, "want: paused at 41 %: stay paused")
+    chk(want(true, 40, true, false, true) == false, "want: paused at 40 %: resume")
+    chk(want(false, 90, true, true, true) == false and want(true, 90, true, true, true) == false, "want: Qi online: never paused")
+    chk(want(true, 90, true, false, false) == false and want(false, 90, true, false, false) == false, "want: limit off: never paused")
+    chk(want(true, nil, true, false, true) == false, "want: capacity unreadable: charge")
+
+    -- 2. menu toggle, default ON
+    local item = menu_items.usb_tablet.sub_item_table[3]
+    chk(item and item.checked_func() == true and item.keep_menu_open == true, "menu: charge limit item, ON by default")
+    item.callback()
+    chk(item.checked_func() == false and G_reader_settings.data.usbtablet_charge_limit == false, "menu: toggled OFF, saved")
+    item.callback()
+    chk(item.checked_func() == true and G_reader_settings.data.usbtablet_charge_limit == true, "menu: toggled ON again")
+
+    local function body_text()
+        local ok, t = pcall(function() return S.widget[1][1][2][1][3].text end)
+        return ok and t or ""
+    end
+    -- 2b. old (marker-less) restore.sh: the screen says the limit is inactive
+    sys(85, "1", "0", "1")
+    CFG.restore = W .. "/restore.sh"
+    chk(start_tablet("mousepad"), "charge: session with an old restore.sh started")
+    chk(body_text():find("Charge limit inactive", 1, true) ~= nil and get(SW) == "1" and not S.chg_paused,
+        "old restore.sh: screen says 'Charge limit inactive', 85 % not paused")
+    T.stop("close"); run_for(1200)
+    CFG.restore = W .. "/restore_c.sh"
+
+    -- 3. a session on USB
+    sys(79, "1", "0", "1")
+    chk(start_tablet("mousepad"), "charge: session started")
+    local body = body_text()
+    chk(body:find("Charge limit on", 1, true) ~= nil and body:find("80", 1, true) ~= nil, "screen: static charge-limit line")
+    chk(get(SW) == "1" and not S.chg_paused and not exists(marker), "79 %: charging stays on (start check ran)")
+    run_for(400)
+    chk(S.feeds == 1 and feeds() == 1, "UDC configured + kusbtab running: dead-man fed once at start (" .. feeds() .. ")")
+    cap(80); tick()
+    chk(get(SW) == "0" and S.chg_paused and exists(marker) and exists(tmarker), "80 %: charging paused, both markers written")
+    tick(); run_for(300)
+    chk(S.feeds == 1 and feeds() == 1, "dead-man: not fed again within 240 s")
+    put(PS .. "bd71827_ac/online", "0"); cap(60); tick()
+    chk(get(SW) == "0" and S.chg_paused, "60 %, charger flag 0 while paused: stays paused (no flapping)")
+    put(SW, "1"); tick()
+    chk(get(SW) == "1" and S.chg_paused, "CHG_EN set to 1 by something else, no charger: switch reads 0, nothing to re-assert")
+    put(PS .. "bd71827_ac/online", "1"); tick()
+    chk(get(SW) == "0" and S.chg_paused, "charger back, switch reads 1: 0 written again")
+    cap(41); tick()
+    chk(get(SW) == "0", "41 %: still paused")
+    cap(40); tick()
+    chk(get(SW) == "1" and not S.chg_paused and not exists(marker) and not exists(tmarker), "40 %: charging on, both markers removed")
+    put(SW, "0"); tick()
+    chk(get(SW) == "0" and not S.chg_paused, "40 %, not paused by us, CHG_EN 0 (thermal): left alone")
+    put(SW, "1")
+    cap(70); tick()
+    chk(get(SW) == "1" and not S.chg_paused, "70 % after the resume: keeps charging (hysteresis)")
+    -- Qi
+    cap(85); put(PS .. "Wireless/online", "1"); tick()
+    chk(get(SW) == "1" and not S.chg_paused, "Qi online at 85 %: not paused")
+    put(PS .. "Wireless/online", ""); tick()
+    chk(get(SW) == "1", "Qi flag unreadable/empty: counts as maybe Qi, not paused")
+    put(PS .. "Wireless/online", "0"); tick()
+    chk(get(SW) == "0" and S.chg_paused, "Qi off, 85 % on USB: paused")
+    put(PS .. "Wireless/online", "1"); tick()
+    chk(get(SW) == "1" and not S.chg_paused, "Qi appears while paused: charging on")
+    put(PS .. "Wireless/online", "0")
+    -- limit off while paused
+    tick(); chk(get(SW) == "0", "paused again")
+    G_reader_settings.data.usbtablet_charge_limit = false; tick()
+    chk(get(SW) == "1" and not S.chg_paused, "limit switched off: charging on")
+    put(SW, "0"); tick()
+    chk(get(SW) == "0", "limit off: a 0 that is not ours is left alone")
+    put(SW, "1"); G_reader_settings.data.usbtablet_charge_limit = nil
+    -- gates
+    CFG.restore = W .. "/restore.sh"   -- old restore.sh (no marker)
+    tick()
+    chk(get(SW) == "1" and not S.chg_paused, "restore.sh without the round-9 marker: never paused")
+    CFG.restore = W .. "/restore_c.sh"
+    local pidtext = get(CFG.pidfile)
+    put(CFG.pidfile, tostring(1))       -- pid 1 is not kusbtab
+    tick()
+    chk(get(SW) == "1" and S.active, "pid file names a non-kusbtab: not paused (session goes on)")
+    put(CFG.pidfile, pidtext)
+    os.execute("mkdir '" .. CFG.restore_lock .. "'")
+    tick()
+    chk(get(SW) == "1", "restore lock present: not paused")
+    os.execute("rmdir '" .. CFG.restore_lock .. "'")
+    os.remove(SW); tick()
+    chk(not exists(SW) and not S.chg_paused, "no switch file: nothing paused, no file created")
+    put(SW, "1")
+    os.rename(CFG.deadman_pidfile, CFG.deadman_pidfile .. ".x"); tick()
+    chk(get(SW) == "1" and not S.chg_paused, "no live dead-man timer: not paused")
+    os.rename(CFG.deadman_pidfile .. ".x", CFG.deadman_pidfile)
+    CFG.charge_marker_tmp = W .. "/no/such/dir/kusbtab.charge_paused"; tick()
+    chk(get(SW) == "1" and not S.chg_paused and not exists(marker), "a marker cannot be written: no 0 written")
+    CFG.charge_marker_tmp = tmarker
+    -- race: the helper goes away between the check and the write of 0
+    local real_open = io.open
+    io.open = function(p, m)
+        if p == SW and m == "w" then os.rename(CFG.pidfile, CFG.pidfile .. ".x") end
+        return real_open(p, m)
+    end
+    tick()
+    io.open = real_open
+    os.rename(CFG.pidfile .. ".x", CFG.pidfile)
+    chk(get(SW) == "1" and not S.chg_paused and not exists(marker), "helper gone right after the write of 0: 1 written back")
+    -- feeding stops when the bus is not configured
+    S.last_feed = nil; put(W .. "/sys/sys/class/udc/11211000.usb/state", "suspended")
+    local f0 = S.feeds; tick(); run_for(300)
+    chk(S.feeds == f0, "UDC 'suspended': dead-man not fed")
+    put(W .. "/sys/sys/class/udc/11211000.usb/state", "configured")
+    S.last_feed = nil; tick(); run_for(300)
+    chk(S.feeds == f0 + 1, "UDC 'configured' again: fed")
+    T.stop("close"); run_for(300)
+
+    -- 4. every way out of a paused session switches charging back on
+    local exits = {
+        { "EXIT strip", function() feed(down(0, 600, 50)); feed(up(0)) end },
+        { "suspend", function() UI:broadcast("Suspend") end },
+        { "plugin onSuspend", function() inst_reader:onSuspend() end },
+        { "KOReader exit", function() inst_fm:onExit() end },
+        { "close", function() inst_reader:onCloseWidget() end },
+        { "restart", function() inst_reader:onRestart() end },
+        { "power off", function() inst_reader:onPowerOff() end },
+        { "screen closed", function() UI:close(S.widget) end },
+        { "Lua error in the touch handler", function() feed({ ev(EV_ABS, TID, nil) }) end },
+        { "Lua error in the charge check", function() put(PS .. "bd71827_bat/capacity", "85")
+            CFG.pidfile = nil; tick(); CFG.pidfile = W .. "/kusbtab.pid" end },
+        { "helper gone (FIFO removed; seen by the minute check)", function()
+            os.rename(CFG.fifo, CFG.fifo .. ".x"); tick(); os.rename(CFG.fifo .. ".x", CFG.fifo) end },
+    }
+    sys(85, "1", "0", "1")
+    for _, e in ipairs(exits) do
+        local rr0 = restore_runs()
+        if start_tablet() then
+            chk(get(SW) == "0" and S.chg_paused and exists(marker), e[1] .. ": paused at 85 % by the start check")
+            e[2]()
+            run_for(300)
+            chk(not S.active, e[1] .. ": session stopped")
+            chk(get(SW) == "1" and not exists(marker) and not S.chg_paused, e[1] .. ": charging back on, marker gone")
+            chk(restore_runs() > rr0, e[1] .. ": restore.sh started")
+        else
+            chk(false, e[1] .. ": could not start")
+        end
+        put(SW, "1")
+        run_for(1200)   -- let kusbtab reopen the FIFO
+    end
+
+    -- 4b. writing 1 fails at stop: markers kept for the retries
+    chk(start_tablet() and get(SW) == "0" and S.chg_paused, "4b: paused session")
+    local ro = io.open
+    io.open = function(p, m) if p == SW and m == "w" then return nil end return ro(p, m) end
+    T.stop("close")
+    io.open = ro
+    run_for(1200)
+    chk(get(SW) == "0" and exists(marker) and exists(tmarker), "write of 1 failed at stop: both markers kept")
+
+    -- 5. crash recovery at the next plugin start (markers from 4b)
+    Plugin:new{ ui = fake_ui }
+    chk(get(SW) == "1" and not exists(marker) and not exists(tmarker), "next start after a crash: our markers -> charging on, markers removed")
+    put(SW, "0"); put(tmarker, "1")
+    Plugin:new{ ui = fake_ui }
+    chk(get(SW) == "1" and not exists(tmarker), "next start, only the /tmp marker: charging on")
+    put(SW, "0")
+    Plugin:new{ ui = fake_ui }
+    chk(get(SW) == "0", "next start, no marker: a 0 that is not ours is left alone")
+    put(SW, "1")
+    io.open = raw_open
 end
 
 print(string.format("LUA RESULT %s: %d passed, %d failed", SCEN, P, F))

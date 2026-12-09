@@ -109,6 +109,30 @@ pp=$!
 sleep 0.3
 lua eagain; chk '[ $? -eq 0 ]' "lua eagain scenario passed"
 kill $pp 2>/dev/null; wait $pp 2>/dev/null
+rm -f "$F"
+
+echo "=== round 9: USB-only charge limit and dead-man feeding (fake sysfs in $W/sys)"
+cp "$BIN" "$W/kusbtab"                       # comm "kusbtab", as on the Kindle
+cat > "$W/restore_c.sh" <<EOF
+#!/bin/sh
+# usbtablet-charge-v2 (fake round-9 restore.sh: only records how it was called)
+echo "ran \$1 pid=\$\$" >> "$W/restore.marker"
+EOF
+rm -f "$W/restore.marker"
+"$W/kusbtab" --selftest --touch-src "$F" --tap-click --seconds 60 > "$W/cout" 2> "$W/cerr" &
+kp=$!
+echo $kp > "$W/kusbtab.pid"
+sh -c 'sleep 120; :' kusbtab-deadman &    # a fake live dead-man timer (cmdline marker)
+dmp=$!
+echo $dmp > "$W/kusbtab.deadman.pid"
+waitfifo
+lua charge; rc=$?
+kill $dmp 2>/dev/null
+chk '[ $rc -eq 0 ]' "lua charge scenario passed"
+chk "grep -q '^ran --feed-deadman pid' $W/restore.marker" "the plugin called restore.sh --feed-deadman"
+chk "! grep -qvE '^ran (koplugin|--feed-deadman) ' $W/restore.marker" "restore.sh only ever called as 'koplugin' or '--feed-deadman'"
+kill -TERM $kp 2>/dev/null; wait $kp
+grep -E "runtime error|Sanitizer" "$W/cerr" && X=$((X+1))
 
 rm -rf "$W"
 echo "USBTABLET TEST RESULT: $P passed, $X failed"

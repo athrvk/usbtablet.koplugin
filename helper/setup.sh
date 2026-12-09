@@ -74,6 +74,7 @@ VID=0x1d6b                  # Linux Foundation  -- test-only pair,
 PID=0x0104                  # "Multifunction Composite Gadget" (NOT 1949:0324)
 FFS_KO=/lib/modules/4.9.77-lab126/kernel/drivers/usb/gadget/function/usb_f_fs.ko
 BAT=$SYS/sys/class/power_supply/bd71827_bat/capacity
+CHG=$SYS/sys/class/power_supply/bd71827_bat/charging   # read only here
 DEADF=$T/kusbtab.deadman.pid
 HPIDF=$T/kusbtab.pid
 STOCK='modprobe g_mass_storage file="" removable=1 idVendor=0x1949 idProduct=0x0324 stall=0'
@@ -111,6 +112,7 @@ check_in_tmp() {
 	[ -x "$T/kusbtab" ] || die "$T/kusbtab not executable (chmod +x $T/kusbtab)"
 	[ -f "$T/restore.sh" ] || die "$T/restore.sh missing"
 	grep -qF "$STOCK" "$T/restore.sh" || die "$T/restore.sh does not contain the exact stock line: $STOCK"
+	grep -qF "usbtablet-charge-v2" "$T/restore.sh" || die "$T/restore.sh is older than round 9 (it cannot switch charging back on); copy the new one"
 }
 
 check_battery() {
@@ -128,6 +130,8 @@ check_battery() {
 #   - the battery status is not Charging/Full
 # The UDC state alone is not enough: after "stockout" no gadget is bound and
 # it reads "not attached" even with a cable in.
+# bd71827_bat/charging is NOT a cable sign: the driver shows it as (DCIN
+# detect && CHG_EN), 0 with no charger; DCIN detect is bd71827_ac/online.
 check_cable_out() {
 	[ -n "$(udc_name)" ] || die "no UDC in $SYS/sys/class/udc"
 	st=$(udc_state)
@@ -136,6 +140,7 @@ check_cable_out() {
 	[ "$st" = "not attached" ] || die "UDC state is '$st', need 'not attached' (unplug the cable)"
 	[ "$ac" = "0" ] || die "charger online (bd71827_ac/online) is '$ac', need exactly 0: a cable may be attached (unplug it)"
 	case "$bs" in Charging|Full) die "battery status is '$bs': a cable is attached (unplug it)" ;; esac
+	[ -e "$T/kusbtab.charge_paused" ] && die "$T/kusbtab.charge_paused exists: the plugin's charge limit left charging paused. Run sh /tmp/restore.sh (it switches charging back on), then try again"
 	say "no cable: UDC $(udc_name) 'not attached', charger online 0, battery '$bs' ok"
 }
 
@@ -422,7 +427,7 @@ start)
 
 status)
 	echo "UDC:        $(udc_name) state '$(udc_state)'"
-	echo "battery:    $(cat "$BAT" 2>/dev/null)%"
+	echo "battery:    $(cat "$BAT" 2>/dev/null)%, charging switch '$(cat "$CHG" 2>/dev/null)' (= charger online AND enabled), plugin pause marker $([ -e "$T/kusbtab.charge_paused" ] && echo PRESENT || echo absent)"
 	echo "configfs:   $(configfs_mounted && echo mounted || echo 'not mounted')"
 	echo "usb_f_fs:   $(ffs_loaded && echo loaded || echo 'not loaded')"
 	echo "g_mass_st.: $(gms_loaded && echo "loaded, refcount $(gms_refcount), $(gms_bound && echo 'bound to UDC' || echo 'NOT bound to UDC')" || echo 'NOT loaded')"
