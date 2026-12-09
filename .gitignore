@@ -1,0 +1,4 @@
+build/
+helper/build/
+*.zip
+*.log
