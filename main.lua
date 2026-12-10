@@ -86,6 +86,16 @@ local CTL_MAGIC = 0x4B540000
 local MODE_VALUE = { tablet = 1, mousepad = 2 }
 local CTL_BYTES = 32
 
+-- Mousepad speed in percent, sent to the helper with the mode (bits 8..15 of
+-- the control value, in steps of 10 %). The host's own settings apply on top.
+local MOUSE_SPEEDS = { { 50, "0.5x" }, { 100, "1x" }, { 150, "1.5x" }, { 200, "2x" }, { 300, "3x" } }
+local function mouseSpeed()
+    local v = G_reader_settings and G_reader_settings.readSetting
+        and tonumber(G_reader_settings:readSetting("usbtablet_mouse_speed"))
+    if v and v >= 30 and v <= 1000 then return v end
+    return 100
+end
+
 -- Paths and timings. Only the PC test harness changes these.
 local CFG = {
     fifo = "/tmp/kusbtab.fifo",
@@ -223,7 +233,7 @@ local ctl = ffi.new("int32_t[8]")
 local function sendMode(fd, mode)
     local sec, usec = nowTime()
     local recs = {
-        { EV_MSC, MSC_RAW, CTL_MAGIC + MODE_VALUE[mode] },
+        { EV_MSC, MSC_RAW, CTL_MAGIC + math.floor(mouseSpeed() / 10) * 256 + MODE_VALUE[mode] },
         { EV_SYN, SYN_REPORT, 0 },
     }
     for i = 0, 1 do
@@ -953,6 +963,23 @@ function UsbTablet:init()
     end
 end
 
+local function speedMenu()
+    local items = {}
+    for i, s in ipairs(MOUSE_SPEEDS) do
+        items[i] = {
+            text = s[2],
+            checked_func = function() return mouseSpeed() == s[1] end,
+            keep_menu_open = true,
+            callback = function()
+                if G_reader_settings and G_reader_settings.saveSetting then
+                    G_reader_settings:saveSetting("usbtablet_mouse_speed", s[1])
+                end
+            end,
+        }
+    end
+    return items
+end
+
 function UsbTablet:addToMainMenu(menu_items)
     -- sorting_hint "tools": the root of the Tools tab (appended after
     -- "More tools"), in both the reader and the file manager menu
@@ -987,6 +1014,12 @@ function UsbTablet:addToMainMenu(menu_items)
                         G_reader_settings:saveSetting("usbtablet_charge_limit", not chargeLimitOn())
                     end
                 end,
+            },
+            {
+                text_func = function()
+                    return string.format(_("Mousepad speed: %gx"), mouseSpeed() / 100)
+                end,
+                sub_item_table = speedMenu(),
             },
         },
     }

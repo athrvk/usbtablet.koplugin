@@ -728,7 +728,7 @@ static void rel_tests(void)
 	CHECK(nr == 0, "mousepad: 10 units (tap candidate): motion held back");
 	tf(1, 540, 500, 24);
 	s = sum_moves(&dy);
-	CHECK(count_k('B') == 0 && s >= 80 && s <= 120 && dy == 0, "mousepad: after 40 units the held motion is sent (%d counts, gain 2, accel <= 1.5)", s);
+	CHECK(count_k('B') == 0 && s >= 80 && s <= 120 && dy == 0, "mousepad: after 40 units the held motion is sent (%d counts, gain 2)", s);
 	for (i = 1; i <= 10; i++) tf(1, 540, 500 - 5 * i, 24 + 12 * i);
 	tf(0, 540, 450, 200);
 	s = sum_moves(&dy);
@@ -756,17 +756,17 @@ static void rel_tests(void)
 	nr = 0;
 	for (i = 1; i <= 64; i++) tf(1, i, 30, 10 + i);
 	s = sum_moves(&dy);
-	CHECK(s == 64 * 260 / 256 && dy == 0, "remainders kept: 64 x 1 unit -> %d counts (want %d)", s, 64 * 260 / 256);
-	/* acceleration is mild and capped */
+	CHECK(s == 64 && dy == 0, "remainders kept: 64 x 1 unit -> %d counts (want 64)", s);
+	/* no acceleration: a fast frame scales like a slow one */
 	{
 		struct tap a; int cx, cy;
 		tap_init(&a, 1, 200);
 		tap_rel_counts(&a, 100, 0, &cx, &cy);
-		CHECK(cx == 300 && cy == 0, "100 units in one frame: x1.5 cap -> 300 counts (%d)", cx);
+		CHECK(cx == 200 && cy == 0, "100 units in one frame at gain 2 -> 200 counts (%d)", cx);
 		tap_init(&a, 1, 200);
 		tap_rel_counts(&a, -1, 0, &cx, &cy);
 		tap_rel_counts(&a, -1, 0, &cx, &cy);
-		CHECK(cx == -2, "negative deltas truncate toward zero with remainder (%d)", cx);
+		CHECK(cx == -2 && MOUSE_GAIN_DEFAULT == 100, "negative deltas truncate toward zero with remainder (%d)", cx);
 	}
 }
 
@@ -819,6 +819,11 @@ static void tap_fifo_tests(void)
 	decode_ok(EV_MSC, MSC_RAW, (int32_t)(FIFO_CTL_MAGIC | MODE_TABLET), 1, "MSC_RAW mode control (tablet)");
 	decode_ok(EV_MSC, MSC_RAW, (int32_t)(FIFO_CTL_MAGIC | 0x77), 1, "MSC_RAW mode control (unknown mode)");
 	decode_ok(EV_MSC, MSC_RAW, 1, 0, "MSC_RAW without the magic");
+	decode_ok(EV_MSC, MSC_RAW, (int32_t)(FIFO_CTL_MAGIC | (20 << 8) | MODE_TABLET), 1, "MSC_RAW mode control with speed");
+	CHECK(fifo_ctl_mode((int32_t)(FIFO_CTL_MAGIC | (20 << 8) | MODE_TABLET)) == MODE_TABLET, "mode read with a speed byte set");
+	CHECK(fifo_ctl_gain((int32_t)(FIFO_CTL_MAGIC | (20 << 8) | MODE_MOUSE)) == 200, "speed byte 20 -> 200%%");
+	CHECK(fifo_ctl_gain((int32_t)(FIFO_CTL_MAGIC | MODE_MOUSE)) == 0, "no speed byte -> 0 (helper default)");
+	CHECK(fifo_ctl_gain((int32_t)(FIFO_CTL_MAGIC | (1 << 8))) == 30 && fifo_ctl_gain((int32_t)(FIFO_CTL_MAGIC | (255 << 8))) == 1000, "speed clamped to 30..1000%%");
 	decode_ok(EV_MSC, MSC_RAW, (int32_t)0x4B550001, 0, "MSC_RAW with a wrong magic");
 	CHECK(fifo_ctl_mode((int32_t)(FIFO_CTL_MAGIC | 1)) == MODE_TABLET && fifo_ctl_mode((int32_t)(FIFO_CTL_MAGIC | 2)) == MODE_MOUSE &&
 	      fifo_ctl_mode((int32_t)(FIFO_CTL_MAGIC | 0x77)) == MODE_MOUSE && fifo_ctl_mode((int32_t)FIFO_CTL_MAGIC) == MODE_MOUSE,

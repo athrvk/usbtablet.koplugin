@@ -94,6 +94,7 @@ G_reader_settings = {
     data = {},
     nilOrTrue = function(self, k) return self.data[k] == nil or self.data[k] == true end,
     saveSetting = function(self, k, v) self.data[k] = v end,
+    readSetting = function(self, k) return self.data[k] end,
 }
 
 -- Input: a class with KOReader's handler names; inhibitInput is the touch part
@@ -273,7 +274,7 @@ if SCEN == "main" then
     chk(menu_items.usb_tablet ~= nil and menu_items.usb_tablet.text == "USB tablet mode", "menu entry 'USB tablet mode' registered")
     local sub = menu_items.usb_tablet.sub_item_table
     chk(menu_items.usb_tablet.sorting_hint == "tools", "menu entry at the root of the Tools tab (sorting_hint 'tools')")
-    chk(type(sub) == "table" and #sub == 3 and sub[1].text == "Start: Mousepad" and sub[2].text == "Start: Tablet"
+    chk(type(sub) == "table" and #sub == 4 and sub[1].text == "Start: Mousepad" and sub[2].text == "Start: Tablet"
         and type(sub[1].callback) == "function" and type(sub[2].callback) == "function"
         and sub[1].checked_func == nil and sub[2].checked_func == nil,
         "submenu: Start: Mousepad, Start: Tablet (no checked_func: the menu closes before start)")
@@ -643,6 +644,12 @@ if SCEN == "charge" then
     chk(item.checked_func() == false and G_reader_settings.data.usbtablet_charge_limit == false, "menu: toggled OFF, saved")
     item.callback()
     chk(item.checked_func() == true and G_reader_settings.data.usbtablet_charge_limit == true, "menu: toggled ON again")
+    local sp = menu_items.usb_tablet.sub_item_table[4]
+    chk(sp and sp.text_func() == "Mousepad speed: 1x" and sp.sub_item_table[2].checked_func(), "menu: mouse speed 1x by default")
+    sp.sub_item_table[4].callback()
+    chk(G_reader_settings.data.usbtablet_mouse_speed == 200 and sp.sub_item_table[4].checked_func(), "menu: speed 2x saved")
+    chk(sp.text_func() == "Mousepad speed: 2x", "menu: label shows 2x")
+    sp.sub_item_table[2].callback()
 
     local function body_text()
         local ok, t = pcall(function() return S.widget[1][1][2][1][3].text end)

@@ -8,6 +8,7 @@ A [KOReader](https://github.com/koreader/koreader) plugin and a small helper tha
 
 - **Mousepad mode:** slide to move the cursor, like a laptop touchpad.
 - **Tablet mode:** the Kindle's screen maps to your whole PC screen.
+- **Mousepad speed** setting (0.5x to 3x) in the menu. The Kindle adds no acceleration of its own; your PC's pointer settings apply.
 - **Tap to click**, double tap to double-click, tap-then-slide to drag.
 - **Charge limit** (USB only, on by default): while a session runs, charging pauses at 80% and resumes at 40%, so a Kindle left plugged in doesn't sit full.
 - On-screen **EXIT** bar. Unplugging or pressing the power button also exits and restores normal USB.
@@ -25,7 +26,7 @@ A [KOReader](https://github.com/koreader/koreader) plugin and a small helper tha
 
 Verified on hardware: USB detection, cursor control from real touches in Mousepad and Tablet modes, tap to click in Mousepad mode, the charge limit pausing at 80% over USB, a session lasting past 10 minutes, and automatic restore on unplug and on the power button.
 
-**Not yet verified on hardware:** charging resuming at 40%, and tap to click in Tablet mode (both tested on a PC only). macOS and Linux hosts are untested.
+**Not yet verified on hardware:** the Mousepad speed setting, charging resuming at 40%, and tap to click in Tablet mode (tested on a PC only). macOS and Linux hosts are untested.
 
 Other Kindle models will probably need changes: the scripts expect the `mtu3` USB controller, a stock `usb_f_fs.ko` module, the stock `g_mass_storage` gadget and a 1236x1648 touch panel.
 

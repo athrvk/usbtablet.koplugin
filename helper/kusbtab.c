@@ -173,11 +173,9 @@
 #define TAP_CLICK_MS    50               /* click: button held this long      */
 #define DTAP_GAP_MS     400              /* lift -> next down for a 2nd tap   */
 #define DTAP_SLOP       60               /* 2nd tap this close to the 1st     */
-/* Mousepad gain: counts per raw unit x 100 (--mouse-gain); 200 = like a
- * 600 cpi mouse. Mild acceleration on top: x1.0 when still, rising
- * linearly to x1.5 at MOUSE_ACCEL_SPEED raw units per frame and above. */
-#define MOUSE_GAIN_DEFAULT 200
-#define MOUSE_ACCEL_SPEED  32
+/* Mousepad gain: counts per raw unit x 100 (--mouse-gain); 100 = 1:1.
+ * No acceleration here: the host's pointer settings do that. */
+#define MOUSE_GAIN_DEFAULT 100
 #define EQ_MAX          16               /* ep1 queue of button edges         */
 
 /* ep1 resubmission holdoff after a failed/cancelled report (host not
@@ -882,8 +880,19 @@ struct fifo_rx {
 #define MODE_DEFAULT MODE_MOUSE
 static int fifo_ctl_mode(int32_t v)
 {
-	return (v & 0xFFFF) == MODE_TABLET ? MODE_TABLET : MODE_MOUSE;
+	return (v & 0xFF) == MODE_TABLET ? MODE_TABLET : MODE_MOUSE;
 }
+/* Bits 8..15 of the control value: Mousepad speed in steps of 10 %
+ * (10 = 1x). Returns the gain in percent, 0 if the writer sent none. */
+static int fifo_ctl_gain(int32_t v)
+{
+	int g = ((v >> 8) & 0xFF) * 10;
+	if (!g)
+		return 0;
+	return g < 30 ? 30 : g > 1000 ? 1000 : g;
+}
+/* gain from the last control record; 0 = use --mouse-gain */
+static int fifo_gain;
 static const char *mode_name(int m) { return m == MODE_TABLET ? "tablet" : "mousepad"; }
 /* called for every control record and (with MODE_DEFAULT) when a writer
  * goes away; set by the normal run and the selftest */
@@ -1012,6 +1021,7 @@ static void fifo_feed(struct fifo_rx *rx, struct touch *t, const uint8_t *d,
 		if (e.type == EV_MSC && e.code == MSC_RAW) {
 			/* mode control record: applied at once, in stream order */
 			rx->ctl++;
+			fifo_gain = fifo_ctl_gain(e.value);
 			if (fifo_ctl_hook)
 				fifo_ctl_hook(fifo_ctl_mode(e.value));
 			continue;
@@ -1390,18 +1400,15 @@ static void tap_release(struct tap *tp, const struct tap_out *o)
 	tap_emit(tp, o, 0, tp->uhx, tp->uhy, "click: button up");
 }
 
-/* raw finger delta -> relative counts (gain, mild acceleration, sub-count
+/* raw finger delta -> relative counts (gain, sub-count
  * remainders kept). Orientation options apply as for absolute positions. */
 static void tap_rel_counts(struct tap *tp, int dx, int dy, int *cx, int *cy)
 {
-	int sp, ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
 	int64_t s;
 	if (opt_swap_xy) { int tmp = dx; dx = dy; dy = tmp; }
 	if (opt_invert_x) dx = -dx;
 	if (opt_invert_y) dy = -dy;
-	sp = ax > ay ? ax : ay;
-	if (sp > MOUSE_ACCEL_SPEED) sp = MOUSE_ACCEL_SPEED;
-	s = (int64_t)tp->gain * (256 + sp * 128 / MOUSE_ACCEL_SPEED) / 100;   /* Q8 */
+	s = (int64_t)tp->gain * 256 / 100;   /* Q8 */
 	tp->remx += (int64_t)dx * s;
 	tp->remy += (int64_t)dy * s;
 	*cx = (int)(tp->remx / 256);          /* truncates toward zero */
@@ -2033,8 +2040,14 @@ static void st_set_mode(int m)
 {
 	printf("mode %s\n", mode_name(m));
 	fflush(stdout);
-	if (st_tap_on)
+	if (st_tap_on) {
 		tap_set_mode(&st_tap, &st_out, m == MODE_MOUSE);
+		if (fifo_gain) {
+			st_tap.gain = fifo_gain;
+			printf("mouse speed %d%%\n", fifo_gain);
+			fflush(stdout);
+		}
+	}
 }
 
 static void fifo_selftest_emit(struct touch *t, const char *why)
@@ -3057,6 +3070,10 @@ static void run_set_mode(int m)
 		       m == MODE_MOUSE ? "relative, report ID 2" : "absolute, report ID 1");
 	tap_set_mode(&A.tap, &run_out, m == MODE_MOUSE);
 	A.mode = m;
+	if (A.tap.gain != (fifo_gain ? fifo_gain : A.mouse_gain)) {
+		A.tap.gain = fifo_gain ? fifo_gain : A.mouse_gain;
+		logmsg("mouse speed: %d%%", A.tap.gain);
+	}
 }
 
 /* a frame from event1 or the FIFO changed slot 0 (why: forced pen-up etc.) */
@@ -3350,7 +3367,7 @@ static void usage(void)
 		"      --input /dev/input/event1   (default; not usable while KOReader grabs it)\n"
 		"      --synthetic [--synthetic-seconds 0] [--synthetic-click-every 5]\n"
 		"      --touch-src /tmp/kusbtab.fifo [--touch-range 1235 1647]\n"
-		"          [--tap-click [--mouse-gain 200]]   (tap = click; Tablet/Mousepad\n"
+		"          [--tap-click [--mouse-gain 100]]   (tap = click; Tablet/Mousepad\n"
 		"          picked by the plugin's mode record, default Mousepad)\n"
 		"  orientation: [--swap-xy] [--invert-x] [--invert-y]\n");
 }

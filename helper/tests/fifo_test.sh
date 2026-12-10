@@ -91,7 +91,7 @@ chk 'awk "/tap: click|double tap: click/ { getline; if (\$0 !~ /click: button up
 chk '[ $(grep -c "^button" "$W/mouse") -eq 0 ] && [ $(grep -c "^mbutton DOWN" "$W/mouse") -eq 4 ] && [ $(grep -c "^mbutton up" "$W/mouse") -eq 4 ]' "mousepad: 4 relative presses/releases, no absolute button"
 chk '[ -z "$(awk "/^mbutton DOWN/ { exit } /^mmove/ { print }" "$W/mouse")" ]' "mousepad: tap and double tap did not move the pointer"
 sx=$(awk '/^mmove .* button up/ { gsub(/[(),+]/, " "); s += $2 } END { print s + 0 }' "$W/mouse")
-chk '[ "$sx" -ge 400 ] && [ "$sx" -le 600 ]' "mousepad slide 200 units right: $sx counts (gain 2, mild accel)"
+chk '[ "$sx" -ge 180 ] && [ "$sx" -le 220 ]' "mousepad slide 200 units right: $sx counts (1:1, no boost)"
 chk 'grep -q "^mmove .* button DOWN" "$W/mouse"' "mousepad tap-drag: motion with the button down"
 chk 'grep -q "SELFTEST tap-click: 6 clicks (2 of them double-tap clicks), 2 drags, 0 aborts, 2 mode records" "$W/terr"' "summary: $(grep -o 'SELFTEST tap-click.*' "$W/terr")"
 grep -E "runtime error|Sanitizer" "$W/terr" && X=$((X+1))
