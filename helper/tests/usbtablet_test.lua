@@ -6,7 +6,7 @@ The FIFO is real; the reader is the native kusbtab --selftest --touch-src
 (started by the shell script), whose printed coordinates the script checks.
 
 usage: luajit usbtablet_test.lua PLUGIN_DIR WORKDIR SCENARIO
-  SCENARIO = main | modes | gone | refuse | eagain | charge
+  SCENARIO = main | modes | ui | gone | refuse | eagain | charge | onetap
 ]]
 local PLUGIN_DIR, W, SCEN = arg[1], arg[2], arg[3]
 local ffi = require("ffi")
@@ -125,16 +125,19 @@ function Input:inhibitInput(toggle)
 end
 local input = setmetatable({ cur_slot = 0 }, Input)
 local rotation = 0
-package.preload["device"] = function()
-    return {
-        input = input,
-        screen = {
-            getRotationMode = function() return rotation end,
-            getWidth = function() return 1236 end,
-            getHeight = function() return 1648 end,
-        },
-    }
-end
+local rot_calls = 0
+local SCALE = 1.25     -- Screen:scaleBySize: the plugin must undo it (px are real pixels)
+local Screen = {
+    DEVICE_ROTATED_UPRIGHT = 0, DEVICE_ROTATED_CLOCKWISE = 1,
+    DEVICE_ROTATED_UPSIDE_DOWN = 2, DEVICE_ROTATED_COUNTER_CLOCKWISE = 3,
+}
+function Screen:getRotationMode() return rotation end
+function Screen:setRotationMode(m) rotation = m; rot_calls = rot_calls + 1 end
+function Screen:getWidth() return rotation % 2 == 1 and 1648 or 1236 end
+function Screen:getHeight() return rotation % 2 == 1 and 1236 or 1648 end
+function Screen:scaleBySize(v) return math.floor(v * SCALE) end
+local Dev = { input = input, screen = Screen, screen_saver_mode = false }
+package.preload["device"] = function() return Dev end
 
 -- UIManager: a task queue run by run_for(); a window stack; the InputEvent hook
 local UI = { tasks = {}, stack = {}, hook_calls = 0, shown = {}, messages = {} }
@@ -155,7 +158,8 @@ function UI:close(w)
         end
     end
 end
-function UI:setDirty() end
+UI.dirty = {}
+function UI:setDirty(w, kind, region) table.insert(self.dirty, { w = w, kind = kind, region = region }) end
 function UI:broadcast(name)
     for i = #self.stack, 1, -1 do
         local w = self.stack[i]
@@ -188,10 +192,24 @@ package.preload["ui/uimanager"] = function() return UI end
 
 local WidgetContainer = class()
 package.preload["ui/widget/container/widgetcontainer"] = function() return WidgetContainer end
-for _, m in ipairs({ "ui/widget/container/centercontainer", "ui/widget/container/framecontainer",
-                     "ui/widget/textboxwidget", "ui/widget/textwidget", "ui/widget/verticalgroup",
-                     "ui/widget/verticalspan", "ui/widget/container/inputcontainer" }) do
-    package.preload[m] = function() return class() end
+package.preload["ui/widget/container/inputcontainer"] = function() return WidgetContainer:extend{} end
+-- TextWidget: measures like a font about 0.55 em wide, 1.4 em high
+local TW = { made = 0, freed = 0, painted = {} }
+package.preload["ui/widget/textwidget"] = function()
+    local c = class()
+    local new = c.new
+    function c:new(o)
+        TW.made = TW.made + 1
+        o = new(self, o)
+        local w = math.floor(#o.text * o.face.size * 0.55)
+        if o.max_width and w > o.max_width then w = o.max_width; o.cut = true end
+        o.size = { w = w, h = math.floor(o.face.size * 1.4) }
+        return o
+    end
+    function c:getSize() return self.size end
+    function c:free() TW.freed = TW.freed + 1 end
+    function c:paintTo(bb, x, y) table.insert(TW.painted, { t = self.text, x = x, y = y, w = self.size.w, h = self.size.h, px = self.face.px, cut = self.cut }) end
+    return c
 end
 package.preload["ui/widget/infomessage"] = function()
     local c = class()
@@ -200,8 +218,17 @@ package.preload["ui/widget/infomessage"] = function()
     return c
 end
 package.preload["ui/gesturerange"] = function() return { new = function(_, o) return o end } end
-package.preload["ffi/blitbuffer"] = function() return { COLOR_WHITE = 0, COLOR_LIGHT_GRAY = 1, COLOR_BLACK = 2 } end
-package.preload["ui/font"] = function() return { getFace = function() return {} end } end
+package.preload["ffi/blitbuffer"] = function() return { COLOR_WHITE = 0, COLOR_LIGHT_GRAY = 1, COLOR_BLACK = 2, COLOR_DARK_GRAY = 3 } end
+-- getFace scales by the DPI like KOReader's; .px = the real pixel size
+package.preload["ui/font"] = function() return { getFace = function(_, name, size) return { name = name, size = Screen:scaleBySize(size), px = Screen:scaleBySize(size) } end } end
+-- a blitbuffer that records what is painted
+local function fakeBB()
+    local bb = { ops = 0 }
+    function bb:paintRect() self.ops = self.ops + 1 end
+    function bb:paintRoundedRect() self.ops = self.ops + 1 end
+    function bb:paintBorder() self.ops = self.ops + 1 end
+    return bb
+end
 package.preload["ui/geometry"] = function() return { new = function(_, o) return o end } end
 package.preload["ui/size"] = function() return { border = { thick = 2 }, span = { vertical_large = 5 } } end
 
@@ -223,6 +250,8 @@ CFG.charge_marker = W .. "/usbtablet.charge_paused"
 CFG.helper_dir = W .. "/no_helper"
 CFG.tmp = W
 CFG.gadget_dir = W .. "/gadget"
+CFG.exit_confirm_s = 0.4     -- EXIT: second tap within this (3 s on the Kindle)
+CFG.session_poll_s = 0.2
 
 -- two instances, like the reader and the file manager
 local menu_items = {}
@@ -261,18 +290,30 @@ local function restore_runs()
     local f = io.open(W .. "/restore.marker"); if not f then return 0 end
     local n = 0; for l in f:lines() do if l:find("^ran koplugin") then n = n + 1 end end; f:close(); return n
 end
--- round 8: the menu entry is a submenu: [1] Start: Mousepad, [2] Start: Tablet,
--- round 10: [3] Start: Pen, [4] charge limit, [5] Mousepad speed
+-- round 11: the menu entry opens the start screen; sessions start from its
+-- tiles (tested in "ui"); the scenarios start a mode directly
 local function start_tablet(mode)
-    local idx = { tablet = 2, pen = 3 }
-    menu_items.usb_tablet.sub_item_table[idx[mode] or 1].callback()
-    run_for(5)   -- the nextTick (and start()'s own)
+    T.start(mode)
     run_for(5)
     return S.active
 end
-local function screen_title()
-    local ok, t = pcall(function() return S.widget[1][1][2][1][1].text end)
-    return ok and t or nil
+local function lay_ids()
+    local t = {}
+    if S.lay then for _, e in ipairs(S.lay.els) do t[e.id] = e end end
+    return t
+end
+-- the centre of a session element, as a raw panel position (inverse of
+-- KOReader's rotation translation)
+local function raw_of(sx, sy)
+    if rotation == 1 then return sy, 1648 - sx end
+    if rotation == 3 then return 1236 - sy, sx end
+    if rotation == 2 then return 1236 - sx, 1648 - sy end
+    return sx, sy
+end
+local function el_raw(id)
+    local e = lay_ids()[id]
+    assert(e, "no element " .. tostring(id))
+    return raw_of(math.floor(e.x + e.w / 2), math.floor(e.y + e.h / 2))
 end
 local function handler_is_stock()
     local h = rawget(input, "handleTouchEv")
@@ -280,26 +321,42 @@ local function handler_is_stock()
 end
 
 -- ----------------------------------------------------------- scenarios ---
+local function dirty_regions(from)
+    local t = {}
+    for i = from + 1, #UI.dirty do t[#t + 1] = UI.dirty[i] end
+    return t
+end
+local function only_regions(from, ids)
+    -- every refresh since `from` is a region equal to one of these elements' rectangles
+    local want = {}
+    for _, id in ipairs(ids) do local e = lay_ids()[id]; if e then want[#want + 1] = e end end
+    local d = dirty_regions(from)
+    if #d == 0 then return false end
+    for _, r in ipairs(d) do
+        local g = r.region
+        if not g then return false end
+        local ok = false
+        for _, e in ipairs(want) do
+            if g.x == e.x and g.y == e.y and g.w == e.w and g.h == e.h then ok = true end
+        end
+        if not ok then return false end
+    end
+    return true
+end
+
 if SCEN == "main" then
-    chk(menu_items.usb_tablet ~= nil and menu_items.usb_tablet.text == "USB tablet mode", "menu entry 'USB tablet mode' registered")
-    local sub = menu_items.usb_tablet.sub_item_table
+    chk(menu_items.usb_tablet ~= nil and menu_items.usb_tablet.text == "USB tablet", "menu entry 'USB tablet' registered")
     chk(menu_items.usb_tablet.sorting_hint == "tools", "menu entry at the root of the Tools tab (sorting_hint 'tools')")
-    chk(type(sub) == "table" and #sub == 5 and sub[1].text == "Start: Mousepad" and sub[2].text == "Start: Tablet"
-        and sub[3].text == "Start: Pen"
-        and type(sub[1].callback) == "function" and type(sub[2].callback) == "function" and type(sub[3].callback) == "function"
-        and sub[1].checked_func == nil and sub[2].checked_func == nil and sub[3].checked_func == nil
-        and sub[3].separator == true and not sub[2].separator,
-        "submenu: Start: Mousepad, Start: Tablet, Start: Pen (no checked_func: the menu closes before start; separator after Pen)")
+    chk(type(menu_items.usb_tablet.callback) == "function" and menu_items.usb_tablet.sub_item_table == nil
+        and menu_items.usb_tablet.checked_func == nil, "menu entry: one tap opens the start screen (no submenu, no checked_func)")
 
-    -- rotation refused
-    rotation = 1
-    chk(not start_tablet() and S.fd == nil and #UI.stack == 0, "rotation 1: not started")
-    chk(UI.messages[#UI.messages] and UI.messages[#UI.messages]:find("rotate"), "rotation 1: message says rotate")
-    rotation = 0
-
-    -- 1. plain stroke
-    chk(start_tablet(), "start: active")
+    -- Mouse & draw, portrait (rotation 0): the pad is y < 1398, raw = area coordinates
+    chk(start_tablet("mousedraw"), "start: active")
     chk(rawget(input, "handleTouchEv") ~= nil and S.fd ~= nil and #UI.stack == 1, "start: wrapper installed, fd open, screen shown")
+    chk(S.phase == "active" and rotation == 0 and S.area.w == 1236 and S.area.h == 1398, "helper already running: pad at once, portrait, area 1236 x 1398")
+    local ids = lay_ids()
+    chk(ids.draw and ids.left and ids.right_later and ids.exit and ids.hint and not ids.right_later.hit,
+        "pad screen: DRAW, Left, Right (later, inactive), EXIT, hints")
     chk(reset_calls >= 1, "start: input:resetState() called")
     orig_calls = 0
     feed(down(0, 100, 300)); feed(move(0, 110, 310)); feed(move(0, 120, 320)); feed(up(0))
@@ -308,25 +365,29 @@ if SCEN == "main" then
     chk(ka_tasks() == 0, "stroke: keepalive cancelled on lift")
     chk(UI.hook_calls >= 1, "stroke: AutoSuspend InputEvent hook fed (" .. UI.hook_calls .. ")")
 
-    -- 2. pressure-only frames: no new frame (position unchanged)
+    -- pressure-only frames: no new frame (position unchanged)
     feed(down(0, 200, 400))
     local n0 = S.frames_sent
     for i = 1, 3 do feed({ ev(EV_ABS, PRESS, 30 + i), ev(EV_ABS, MAJOR, 4), syn() }) end
     chk(S.frames_sent == n0, "pressure-only frames: nothing extra sent")
     feed(up(0))
 
-    -- 3. two fingers: slot 1 never forwarded
+    -- two fingers on the pad: the second is ignored, in either slot order
     n0 = S.frames_sent
     feed(down(0, 300, 500)); feed(down(1, 900, 900)); feed(move(1, 910, 910)); feed(up(1))
     feed(move(0, 305, 505)); feed(up(0))
-    chk(S.frames_sent - n0 == 3, "two fingers: only slot 0 sent (3 frames): " .. (S.frames_sent - n0))
+    chk(S.frames_sent - n0 == 3, "two pad fingers: only the first is sent (3 frames): " .. (S.frames_sent - n0))
+    n0 = S.frames_sent
+    feed(down(1, 340, 540)); feed(down(0, 905, 905)); feed(move(0, 915, 915)); feed(move(1, 345, 545)); feed(up(0)); feed(up(1))
+    chk(S.frames_sent - n0 == 3, "slot 1 lands first: slot 1 is the pad finger, slot 0 ignored (3 frames): " .. (S.frames_sent - n0))
 
     -- frame omitting ABS_MT_SLOT continues the last slot (kernel omits unchanged slot)
+    feed({ ev(EV_ABS, SLOT, 0) })
     n0 = S.frames_sent
     feed(down(0, 320, 520)); feed({ ev(EV_ABS, X, 330), syn() }); feed(up(0))
     chk(S.frames_sent - n0 == 3, "frame without ABS_MT_SLOT applies to the current slot")
 
-    -- 4. keepalive: hold still 1.5 s
+    -- keepalive: hold still 1.5 s
     feed(down(0, 400, 600))
     local k0 = S.frames_sent
     run_for(1500)
@@ -336,7 +397,7 @@ if SCEN == "main" then
     run_for(100)
     chk(ka_tasks() == 0 and not S.ka_scheduled, "keepalive: stopped after lift")
 
-    -- 5. id replaced without -1 (lift and touch inside one frame): up then down
+    -- id replaced without -1 (lift and touch inside one frame): up then down
     feed(down(0, 450, 650))
     n0 = S.frames_sent
     tid_counter = tid_counter + 1
@@ -344,66 +405,119 @@ if SCEN == "main" then
     chk(S.frames_sent - n0 == 2, "id replaced: up + down sent")
     feed(up(0))
 
-    -- 6. SYN_DROPPED mid-stroke lifts the pen; contact resumes as a new stroke
+    -- SYN_DROPPED mid-stroke lifts the finger; the contact resumes as a new stroke
     feed(down(0, 470, 670))
     feed({ ev(EV_ABS, X, 471), ev(EV_SYN, 3, 0), ev(EV_ABS, X, 999), syn() })
-    chk(not S.down, "SYN_DROPPED: pen lifted")
+    chk(not S.down, "SYN_DROPPED: finger lifted")
     feed(move(0, 480, 680))
-    chk(S.down, "after SYN_DROPPED: next frame starts a new stroke")
+    chk(S.down, "after SYN_DROPPED: the pad contact starts a new stroke")
     feed(up(0))
 
-    -- 7. contact starting in the EXIT strip, moving out, lifting outside: nothing sent, no stop
+    -- DRAW held with a second finger: frames carry ink; released: no ink
+    local dx, dy = el_raw("draw")
+    feed(down(1, dx, dy))
+    chk(S.draw_slot == 1 and not S.down, "DRAW held: no pad frame by itself")
+    feed(down(0, 500, 500)); feed(move(0, 520, 500))
+    chk(S.down and S.ink_sent == true, "pad finger while DRAW is held: frames with ink")
+    feed(up(1))
+    chk(S.down and S.ink_sent == false, "DRAW released mid-stroke: a frame without ink at once (pad finger still down)")
+    feed(move(0, 540, 500)); feed(up(0))
+    chk(not S.ink_lock, "a long DRAW hold with a pad finger does not lock")
+    -- pad finger first, then DRAW (other landing order)
+    feed(down(0, 560, 560)); feed(down(1, dx, dy))
+    chk(S.ink_sent == true, "pad first, then DRAW: ink on")
+    feed(up(0)); feed(up(1))
+    chk(not S.ink_lock and not S.down, "pad first: no lock, all up")
+
+    -- quick tap on DRAW = lock; frames then carry ink; tap again = unlock
+    local d0 = #UI.dirty
+    feed(down(1, dx, dy)); feed(up(1))
+    chk(S.ink_lock == true and lay_ids().draw.inv == true, "quick DRAW tap: locked, the button is black (DRAWING)")
+    chk(only_regions(d0, { "draw", "hint" }), "lock: only the DRAW button and the hint are refreshed")
+    feed(down(0, 600, 600)); feed(move(0, 610, 600))
+    chk(S.ink_sent == true, "locked: a pad stroke draws (ink)")
+    feed(down(1, dx, dy)); feed(move(0, 620, 600))
+    chk(S.ink_sent == false, "locked + DRAW held: moves without ink")
+    feed(up(1)); feed(move(0, 630, 600))
+    chk(S.ink_sent == true and S.ink_lock, "DRAW let go (it was not a tap: pad finger down): ink again, still locked")
+    feed(up(0))
+    feed(down(1, dx, dy)); feed(up(1))
+    chk(not S.ink_lock and not lay_ids().draw.inv, "quick DRAW tap again: unlocked")
+
+    -- Left button = one click command; Right is inactive
+    local lx, ly = el_raw("left")
+    local c0 = S.cmds_sent
+    feed(down(1, lx, ly)); feed(up(1))
+    chk(S.cmds_sent == c0 + 1, "Left: one click command sent")
+    feed(down(1, lx, ly)); feed(move(1, 100, 300)); feed(up(1))
+    chk(S.cmds_sent == c0 + 1, "Left pressed, lifted outside: nothing")
+    local rx, ry = el_raw("right_later")
+    feed(down(1, rx, ry)); feed(up(1))
+    chk(S.cmds_sent == c0 + 1 and S.active, "Right (later): nothing")
+
+    -- EXIT needs two taps; a contact that starts on EXIT is never forwarded
+    local ex, ey = el_raw("exit")
     n0 = S.frames_sent
-    feed(down(0, 700, 50)); feed(move(0, 700, 800)); feed(up(0))
-    chk(S.active and S.frames_sent == n0, "strip start, lift outside: nothing sent, still active")
-    -- 8. contact starting outside, lifting inside the strip: forwarded, no stop
-    feed(down(0, 720, 900)); feed(move(0, 720, 40)); feed(up(0))
-    chk(S.active and S.frames_sent - n0 == 3, "outside start, lift in strip: forwarded, still active")
-    -- second finger tapping EXIT while slot 0 draws
+    feed(down(0, ex, ey)); feed(move(0, 700, 800)); feed(up(0))
+    chk(S.active and S.frames_sent == n0 and not S.exit_armed, "EXIT pressed, lifted outside: nothing sent, not armed")
+    feed(down(0, 720, 900)); feed(move(0, ex, ey)); feed(up(0))
+    chk(S.active and S.frames_sent - n0 == 3 and not S.exit_armed, "pad stroke ending on EXIT: forwarded (clamped to the pad), not armed")
+    d0 = #UI.dirty
+    feed(down(1, ex, ey)); feed(up(1))
+    chk(S.active and S.exit_armed and lay_ids().exit.inv == true, "EXIT once: armed (SURE?), still active")
+    chk(only_regions(d0, { "exit" }), "EXIT armed: only the EXIT button is refreshed")
+    run_for(600)
+    chk(S.active and not S.exit_armed, "EXIT not tapped again within the time: disarmed")
+    -- second finger taps EXIT twice while slot 0 draws
     feed(down(0, 740, 1000))
     local r0 = restore_runs()
-    feed(down(1, 600, 60)); feed(up(1))
-    chk(not S.active, "EXIT tap with a second finger (slot 1) while drawing: stopped")
+    feed(down(1, ex, ey)); feed(up(1))
+    chk(S.active, "EXIT tap 1 while drawing: still active")
+    feed(down(1, ex, ey)); feed(up(1))
+    chk(not S.active, "EXIT tap 2 (second finger) while drawing: stopped")
     chk(handler_is_stock(), "EXIT: KOReader handler restored")
     chk(S.fd == nil and ka_tasks() == 0, "EXIT: fd closed, no keepalive task")
     orig_calls = 0
     feed(up(0))
     chk(orig_calls == 3, "after stop: events reach KOReader again (" .. orig_calls .. " of 3)")
     run_for(300)
-    chk(#UI.stack == 0, "EXIT: screen closed")
+    chk(#UI.stack == 1 and S.after ~= nil and UI.stack[1] == S.after, "EXIT: session screen closed, the after screen shown")
+    chk(S.after and S.after.state == "unplug", "after screen: 'Unplug' (no cable reading = not out)")
     chk(restore_runs() == r0 + 1, "EXIT: restore.sh started once")
+    UI:close(S.after); run_for(50)
+    chk(S.after == nil and #UI.stack == 0, "after screen closed")
 
-    -- 9. EXIT tap with slot 0
+    -- EXIT twice with slot 0
     chk(start_tablet(), "restart tablet mode")
-    feed(down(0, 600, 50)); feed(move(0, 610, 60))
-    chk(S.active and S.frames_sent == 0, "EXIT strip contact: not forwarded")
+    feed(down(0, ex, ey)); feed(up(0)); feed(down(0, ex, ey)); feed(move(0, ex + 5, ey + 5))
+    chk(S.active and S.frames_sent == 0, "EXIT contacts: not forwarded")
     feed(up(0))
-    chk(not S.active and handler_is_stock(), "EXIT strip lift: stopped, handler restored")
+    chk(not S.active and handler_is_stock(), "EXIT twice: stopped, handler restored")
     T.stop("suspend"); inst_reader:onSuspend(); inst_fm:onExit()
     run_for(300)
     chk(restore_runs() == r0 + 2, "stop is idempotent: restore ran once for this session (" .. restore_runs() - r0 .. " total)")
+    if S.after then UI:close(S.after) end
 
-    -- 10. error injection: a broken event -> stop, handler restored
+    -- error injection: a broken event -> stop, handler restored
     chk(start_tablet(), "start for error injection")
     feed({ ev(EV_ABS, TID, nil) })
     chk(not S.active and handler_is_stock(), "Lua error in handler: stopped, handler restored")
     run_for(50)
     chk(UI.messages[#UI.messages] and UI.messages[#UI.messages]:find("error"), "Lua error: message shown")
 
-    -- 11. suspend while a finger is down (broadcast to the screen widget first)
+    -- suspend while a finger is down (broadcast to the screen widget first)
     chk(start_tablet(), "start for suspend")
     feed(down(0, 800, 1000))
     chk(S.ka_scheduled, "suspend: keepalive running before")
     UI:broadcast("Suspend")
     chk(not S.active and handler_is_stock() and S.fd == nil, "suspend: stopped, handler restored, fd closed")
     chk(ka_tasks() == 0, "suspend: keepalive does not survive")
-    -- KOReader then inhibits and later restores input: must end on the stock handler
     input:inhibitInput(true); input:inhibitInput(false)
     chk(rawget(input, "handleTouchEv") == Input.handleTouchEv or rawget(input, "handleTouchEv") == nil, "suspend: after inhibit/uninhibit, stock handler")
     input.handleTouchEv = nil   -- back to the class method
     run_for(300)
 
-    -- 12. input inhibited mid-session, stop while inhibited, then uninhibit
+    -- input inhibited mid-session, stop while inhibited, then uninhibit
     chk(start_tablet(), "start for inhibit-mid-session")
     input:inhibitInput(true)
     chk(rawget(input, "_abs_ev_handler") ~= nil and rawget(input, "_abs_ev_handler") ~= Input.handleTouchEv, "inhibit: our wrapper is held aside")
@@ -413,10 +527,10 @@ if SCEN == "main" then
     orig_calls = 0
     input:handleTouchEv(syn())
     chk(orig_calls == 1 and rawget(input, "_abs_ev_handler") == nil, "uninhibit after stop: stock handler active")
-    input.handleTouchEv = nil   -- back to the class method
+    input.handleTouchEv = nil
     run_for(300)
 
-    -- 13. inhibited at start: install into _abs_ev_handler, active after uninhibit
+    -- inhibited at start: install into _abs_ev_handler, active after uninhibit
     input:inhibitInput(true)
     chk(start_tablet(), "start while inhibited")
     chk(rawget(input, "_abs_ev_handler") ~= Input.handleTouchEv, "inhibited start: wrapper installed where KOReader holds the handler")
@@ -428,7 +542,7 @@ if SCEN == "main" then
     chk(not S.active and handler_is_stock(), "other UI instance closing stops tablet mode (module-level state)")
     run_for(300)
 
-    -- 14. someone wraps on top of us; after stop our wrapper is a pass-through
+    -- someone wraps on top of us; after stop our wrapper is a pass-through
     chk(start_tablet(), "start for wrap-on-top")
     local ours = input.handleTouchEv
     local top_calls = 0
@@ -441,18 +555,18 @@ if SCEN == "main" then
     input.handleTouchEv = nil
     run_for(300)
 
-    -- 15. re-dofile of main.lua shares the session state
+    -- re-dofile of main.lua shares the session state
     local Plugin2 = dofile(plugin_file)
     chk(Plugin2._test.S == S, "re-loaded module shares the session state")
 
-    -- 16. stroke at the panel maximum, then stop with the finger down (pen-up sent before close)
+    -- the pad's corner, then stop with the finger down (lift sent before close)
     chk(start_tablet(), "start for max/stop-while-down")
-    feed(down(0, 1235, 1647)); feed(move(0, 1230, 1640))
+    feed(down(0, 1235, 1397)); feed(move(0, 1230, 1390))
     T.stop("close")
     run_for(300)
-    chk(S.fd == nil and not S.down, "stop with finger down: pen-up sent, fd closed")
+    chk(S.fd == nil and not S.down, "stop with finger down: lift sent, fd closed")
 
-    -- 17. SIGPIPE check (every start above used the real /proc/self/status)
+    -- SIGPIPE check (every start above used the real /proc/self/status)
     local real_status = CFG.proc_status
     local function status_file(name, body)
         local p = W .. "/" .. name
@@ -488,18 +602,18 @@ if SCEN == "main" then
     end
     CFG.proc_status = real_status
 
-    -- 18. first contact after start without X/Y: seeded from KOReader's ev_slots[0]
+    -- first contact after start without X/Y: seeded from KOReader's ev_slots[0]
     input.ev_slots = { [0] = { slot = 0, x = 530, y = 730, id = -1 } }
     reset_calls = 0
     chk(start_tablet(), "start for ev_slots seeding")
     chk(reset_calls >= 1 and input.ev_slots[0].x == nil, "seeding: resetState() wiped KOReader's ev_slots after start")
     n0 = S.frames_sent
+    feed({ ev(EV_ABS, SLOT, 0) })
     tid_counter = tid_counter + 1
     feed({ ev(EV_ABS, TID, tid_counter), ev(EV_ABS, PRESS, 40), syn() })   -- no X, no Y
     chk(S.down and S.last_x == 530 and S.last_y == 730 and S.frames_sent - n0 == 1, "seeding: contact without X/Y sent at (530,730)")
     feed(up(0))
     T.stop("close"); run_for(300)
-    -- nil-guarded: no ev_slots / no x -> no seed, nothing sent for a contact without X/Y
     for _, evs in ipairs({ false, { [0] = { slot = 0 } } }) do
         input.ev_slots = evs or nil
         chk(start_tablet(), "start without seed (" .. (evs and "slot without x/y" or "ev_slots nil") .. ")")
@@ -511,7 +625,7 @@ if SCEN == "main" then
         T.stop("close"); run_for(300)
     end
 
-    -- 19. a late close of an OLD screen must not stop a newer session
+    -- a late close of an OLD screen must not stop a newer session
     chk(start_tablet(), "start session A")
     local wA = S.widget
     T.stop("close"); run_for(300)
@@ -519,9 +633,9 @@ if SCEN == "main" then
     chk(start_tablet(), "start session B")
     local wB = S.widget
     chk(wB ~= nil and wB ~= wA, "session B has its own screen")
-    wA:onCloseWidget()   -- deferred/duplicate close of A's screen
+    wA:onCloseWidget()
     chk(S.active and S.widget == wB and handler_is_stock() == false, "old screen's onCloseWidget: session B still active")
-    UI:close(wB)         -- B's own screen closed from outside
+    UI:close(wB)
     chk(not S.active and S.widget == nil and handler_is_stock() and S.fd == nil, "own screen closed: session B stopped")
     run_for(300)
     chk(#UI.stack == 0, "session B: nothing left on the stack")
@@ -529,41 +643,426 @@ end
 
 if SCEN == "modes" then
     -- reader: kusbtab --selftest --tap-click (the shell script checks its output)
-    chk(start_tablet("mousepad"), "modes: Start: Mousepad -> active")
-    chk(S.mode == "mousepad" and screen_title() == "USB tablet: Mousepad mode", "modes: screen says Mousepad (" .. tostring(screen_title()) .. ")")
+    chk(start_tablet("mousedraw"), "modes: Mouse & draw -> active")
+    chk(S.mode == "mousedraw" and rotation == 0, "modes: Mouse & draw in portrait (default)")
     chk(S.frames_sent == 0, "modes: the control frame is not counted as a touch frame")
     feed(down(0, 300, 300)); run_for(60); feed(up(0)); run_for(150)                   -- tap
     feed(down(0, 600, 600))                                                           -- slide
     for i = 1, 10 do feed(move(0, 600 + 20 * i, 600)); run_for(20) end
+    feed(up(0)); run_for(500)
+    local dx, dy = el_raw("draw")                                                     -- DRAW held: drag with the button
+    feed(down(1, dx, dy)); run_for(30); feed(down(0, 600, 800))
+    for i = 1, 5 do feed(move(0, 600 + 20 * i, 800)); run_for(20) end
+    feed(up(0)); run_for(30); feed(up(1)); run_for(500)
+    local lx, ly = el_raw("left")                                                     -- Left = one click
+    feed(down(1, lx, ly)); run_for(30); feed(up(1)); run_for(500)
+    T.stop("close"); run_for(400)
+    chk(start_tablet("absmouse"), "modes: Absolute mouse -> active")
+    chk(S.mode == "absmouse" and rotation == 1 and S.area.w == 1648 and S.area.h == 927, "modes: Absolute mouse held sideways, area 1648 x 927 (16:9)")
+    local tx, ty = raw_of(748, 500)
+    feed(down(0, tx, ty)); run_for(60); feed(up(0)); run_for(150)                     -- tap at screen (748,500)
+    T.stop("close"); run_for(400)
+    chk(rotation == 0, "modes: rotation back to portrait after Absolute mouse")
+    chk(start_tablet("pen"), "modes: Pen tablet -> active")
+    chk(S.mode == "pen" and rotation == 1, "modes: Pen held sideways")
+    local hx, hy = raw_of(400, 300)                                                   -- hover slide
+    feed(down(0, hx, hy)); run_for(30)
+    for i = 1, 5 do local x, y = raw_of(400 + 30 * i, 300 + 10 * i); feed(move(0, x, y)); run_for(20) end
     feed(up(0)); run_for(300)
+    local px, py = raw_of(700, 400)                                                   -- quick tap
+    feed(down(0, px, py)); run_for(60); feed(up(0)); run_for(300)
+    local pdx, pdy = el_raw("draw")                                                   -- DRAW stroke
+    local sx, sy = raw_of(900, 500)
+    feed(down(1, pdx, pdy)); run_for(30); feed(down(0, sx, sy)); run_for(30)
+    for i = 1, 5 do local x, y = raw_of(900 + 30 * i, 500); feed(move(0, x, y)); run_for(20) end
+    feed(up(0)); run_for(30); feed(up(1)); run_for(300)
+    local rx, ry = el_raw("right")                                                    -- Right = barrel click
+    feed(down(1, rx, ry)); run_for(30); feed(up(1)); run_for(300)
+    local qx, qy = raw_of(1000, 600)                                                  -- stop while hovering
+    feed(down(0, qx, qy)); run_for(100)
     T.stop("close"); run_for(400)
-    chk(start_tablet("tablet"), "modes: Start: Tablet -> active")
-    chk(S.mode == "tablet" and screen_title() == "USB tablet: Tablet mode", "modes: screen says Tablet (" .. tostring(screen_title()) .. ")")
-    feed(down(0, 900, 900)); run_for(60); feed(up(0)); run_for(150)                   -- tap
-    T.stop("close"); run_for(400)
-    -- round 10: Pen
-    chk(start_tablet("pen"), "modes: Start: Pen -> active")
-    chk(S.mode == "pen" and screen_title() == "USB tablet: Pen mode", "modes: screen says Pen (" .. tostring(screen_title()) .. ")")
-    local body = (function() local ok, t = pcall(function() return S.widget[1][1][2][1][3].text end); return ok and t or "" end)()
-    chk(body:find("pen", 1, true) ~= nil and body:find("Tap = click", 1, true) == nil,
-        "modes: Pen screen text explains the pen (no 'Tap = click')")
-    feed(down(0, 400, 500)); run_for(30)                                              -- stroke
-    for i = 1, 5 do feed(move(0, 400 + 30 * i, 500 + 10 * i)); run_for(20) end
-    feed(up(0)); run_for(100)
-    feed(down(0, 700, 800)); run_for(60); feed(up(0)); run_for(100)                   -- quick tap
-    feed(down(0, 1000, 1200)); run_for(100)                                           -- stop while down
-    T.stop("close"); run_for(400)
+    chk(rotation == 0, "modes: rotation back after Pen")
     T.start(); run_for(5)
-    chk(S.active and S.mode == "mousepad", "modes: start() without a mode -> Mousepad")
+    chk(S.active and S.mode == "mousedraw", "modes: start() without a mode -> Mouse & draw")
     T.stop("close"); run_for(300)
     T.start("bogus"); run_for(5)
-    chk(S.active and S.mode == "mousepad", "modes: unknown mode -> Mousepad")
+    chk(S.active and S.mode == "mousedraw", "modes: unknown mode -> Mouse & draw")
     T.stop("close"); run_for(300)
+    chk(T.normMode("mousepad") == "mousedraw" and T.normMode("tablet") == "absmouse" and T.normMode("pen") == "pen",
+        "modes: round-10 names still work (mousepad, tablet)")
+end
+
+if SCEN == "ui" then
+    -- 1. every layout: in bounds, every text bounded, buttons do not overlap,
+    --    paints without error, painted texts fit (measured by the stub)
+    local layouts = {}
+    local function add(name, L) layouts[#layouts + 1] = { name = name, L = L } end
+    local Lay = T.Layout
+    for _, o in ipairs({ { 1236, 1648, "portrait" }, { 1648, 1236, "landscape" } }) do
+        local w, h, on = o[1], o[2], o[3]
+        for _, page in ipairs({ "start", "settings", "more" }) do
+            add("menu-" .. page .. "-" .. on, Lay.menu(w, h, page, { battery = 77, cable = "cable unplugged" }))
+        end
+        for row = 1, 6 do add("setup-" .. row .. "-" .. on, Lay.setup(w, h, "absmouse", row)) end
+        add("plug-" .. on, Lay.plug(w, h))
+        for _, st in ipairs({ "unplug", "wait", "done" }) do add("after-" .. st .. "-" .. on, Lay.after(w, h, st)) end
+        for _, side in ipairs({ "left", "right" }) do
+            for _, lock in ipairs({ false, true }) do
+                for _, armed in ipairs({ false, true }) do
+                    add(string.format("mousedraw-%s-%s-%s-%s", on, side, lock and "lock" or "free", armed and "armed" or "exit"),
+                        Lay.pad(w, h, { mode = "mousedraw", side = side, lock = lock, exit_armed = armed }))
+                end
+            end
+        end
+    end
+    for _, shape in ipairs({ "16:9", "16:10", "stretch" }) do
+        for _, side in ipairs({ "left", "right" }) do
+            for _, lock in ipairs({ false, true }) do
+                add(string.format("pen-%s-%s-%s", shape, side, lock and "lock" or "free"),
+                    Lay.pad(1648, 1236, { mode = "pen", side = side, lock = lock, exit_armed = lock, battery = 100, shape = shape }))
+            end
+        end
+        add("absmouse-" .. shape, Lay.pad(1648, 1236, { mode = "absmouse", battery = 7, shape = shape, exit_armed = false }))
+    end
+    local bad_bounds, bad_text, bad_overlap, bad_paint = {}, {}, {}, {}
+    for _, it in ipairs(layouts) do
+        local L = it.L
+        local hits = {}
+        for _, e in ipairs(L.els) do
+            if e.x < 0 or e.y < 0 or e.x + e.w > L.w or e.y + e.h > L.h then bad_bounds[#bad_bounds + 1] = it.name .. ":" .. e.id end
+            for _, t in ipairs(e.texts) do
+                if not (t.maxw and t.maxw > 0 and t.maxh and t.maxh > 0) or (e.box and t.maxw > e.w) then bad_text[#bad_text + 1] = it.name .. ":" .. e.id end
+                local x0 = t.a == "mm" and t.x - t.maxw / 2 or t.x
+                if x0 < 0 or x0 + t.maxw > L.w + 1 then bad_text[#bad_text + 1] = it.name .. ":" .. e.id .. " (" .. t.t .. ")" end
+            end
+            if e.hit then
+                for _, o in ipairs(hits) do
+                    if e.x < o.x + o.w and o.x < e.x + e.w and e.y < o.y + o.h and o.y < e.y + e.h then
+                        bad_overlap[#bad_overlap + 1] = it.name .. ":" .. e.id .. "/" .. o.id
+                    end
+                end
+                hits[#hits + 1] = e
+            end
+        end
+        TW.painted = {}
+        local m0, f0 = TW.made, TW.freed
+        local ok, err = pcall(T.paint, fakeBB(), 0, 0, L)
+        if not ok then bad_paint[#bad_paint + 1] = it.name .. ": " .. tostring(err) end
+        if TW.made - m0 ~= TW.freed - f0 then bad_paint[#bad_paint + 1] = it.name .. ": TextWidgets not freed" end
+        local idx = 0
+        for _, e in ipairs(L.els) do
+            for _, t in ipairs(e.texts) do
+                idx = idx + 1
+                local p = TW.painted[idx]
+                if not p or p.w > t.maxw or p.h > t.maxh + 1 then bad_paint[#bad_paint + 1] = it.name .. ": '" .. t.t .. "' does not fit" end
+            end
+        end
+    end
+    chk(#layouts == 57, "ui: " .. #layouts .. " layouts built (portrait, landscape, both DRAW sides, 3 monitor shapes)")
+    chk(#bad_bounds == 0, "ui: every element inside the screen " .. table.concat(bad_bounds, ", "))
+    chk(#bad_text == 0, "ui: every text has a width and height bound inside its box and the screen " .. table.concat(bad_text, ", "))
+    chk(#bad_overlap == 0, "ui: tappable elements never overlap " .. table.concat(bad_overlap, ", "))
+    chk(#bad_paint == 0, "ui: every layout paints, every painted text within its bound " .. table.concat(bad_paint, ", "))
+    -- shrink-to-fit and the ellipsis, through the DPI scaling stub
+    local tw, px = T.fitText({ t = "Mouse & draw", px = 96, maxw = 2000, maxh = 200, a = "mm" })
+    chk(tw.face.px >= 95 and tw.face.px <= 97 and not tw.cut, "ui: text at its pixel size despite the DPI scaling (96 px -> " .. tw.face.px .. ")")
+    tw, px = T.fitText({ t = "Hold the black button to move without drawing", px = 42, maxw = 500, maxh = 80, a = "mm" })
+    chk(tw:getSize().w <= 500 and px < 42 and px >= 21, "ui: too long: shrunk to " .. px .. " px")
+    tw = T.fitText({ t = string.rep("long text ", 40), px = 42, maxw = 300, maxh = 80, a = "mm" })
+    chk(tw:getSize().w <= 300 and tw.cut, "ui: far too long: half size, then cut with an ellipsis")
+    -- a dump for the PC text-width check (tests/layout_fit.py)
+    local jp = os.getenv("LAYOUT_JSON")
+    if jp and jp ~= "" then
+        local function q(s) return '"' .. tostring(s):gsub('[%c"\\]', function(c) return string.format("\\u%04x", c:byte()) end) .. '"' end
+        local parts = {}
+        for _, it in ipairs(layouts) do
+            local els = {}
+            for _, e in ipairs(it.L.els) do
+                local ts = {}
+                for _, t in ipairs(e.texts) do
+                    ts[#ts + 1] = string.format('{"t":%s,"x":%d,"y":%d,"px":%d,"bold":%s,"grey":%s,"a":%s,"maxw":%d,"maxh":%d}',
+                        q(t.t), t.x, t.y, t.px, tostring(t.bold == true), tostring(t.grey == true), q(t.a), t.maxw, t.maxh)
+                end
+                els[#els + 1] = string.format('{"id":%s,"x":%d,"y":%d,"w":%d,"h":%d,"box":%d,"fill":%s,"inv":%s,"icon":%s,"state":%s,"texts":[%s]}',
+                    q(e.id), e.x, e.y, e.w, e.h, e.box or 0, q(e.fill or ""), tostring(e.inv == true), q(e.icon or ""), q(e.state or ""), table.concat(ts, ","))
+            end
+            parts[#parts + 1] = string.format('{"name":%s,"w":%d,"h":%d,"els":[%s]}', q(it.name), it.L.w, it.L.h, table.concat(els, ","))
+        end
+        local f = assert(io.open(jp, "w")); f:write("[" .. table.concat(parts, ",\n") .. "]\n"); f:close()
+        print("layouts written to " .. jp)
+    end
+
+    -- 2. pad areas: monitor shape kept (letterbox / pillarbox), at least the bar
+    local A = T.monitorArea
+    local a1, a2, a3 = A(1648, 1236, "16:9"), A(1648, 1236, "16:10"), A(1648, 1236, "stretch")
+    chk(a1.x == 0 and a1.w == 1648 and a1.h == 927, "ui: 16:9 area 1648 x 927 (bar 309)")
+    chk(a2.h == 986 and a2.w == 1577 and a2.x == 35, "ui: 16:10 area 1577 x 986, centred (pillarbox 35 px)")
+    chk(a3.x == 0 and a3.w == 1648 and a3.h == 986, "ui: stretch area 1648 x 986")
+    chk(math.abs(a1.w / a1.h - 16 / 9) < 0.003 and math.abs(a2.w / a2.h - 16 / 10) < 0.003, "ui: aspect ratios 16:9 and 16:10 within 0.2 %")
+    local pl = T.Layout.pad(1648, 1236, { mode = "pen", side = "left", shape = "16:10" })
+    chk(T.hitTest(pl, 10, 500) == "pad" and T.hitTest(pl, 255, 1100) == "draw" and T.hitTest(pl, 1500, 1100) == "exit"
+        and T.hitTest(pl, 680, 1100) == "right", "ui: pen hit-test: pillarbox margin = pad, DRAW, Right, EXIT")
+    local pr = T.Layout.pad(1648, 1236, { mode = "pen", side = "right", shape = "16:9" })
+    chk(T.hitTest(pr, 1648 - 255, 1100) == "draw" and T.hitTest(pr, 150, 1100) == "exit", "ui: DRAW side right: the bar is mirrored")
+    local mp = T.Layout.pad(1236, 1648, { mode = "mousedraw", side = "left" })
+    chk(T.hitTest(mp, 600, 1397) == "pad" and T.hitTest(mp, 280, 1523) == "draw" and T.hitTest(mp, 685, 1523) == "left"
+        and T.hitTest(mp, 915, 1523) == nil and T.hitTest(mp, 1128, 1523) == "exit" and T.hitTest(mp, 550, 1523) == nil,
+        "ui: Mouse & draw hit-test: pad, DRAW, Left, Right (inactive), EXIT, gaps: "
+        .. table.concat({ tostring(T.hitTest(mp, 600, 1397)), tostring(T.hitTest(mp, 280, 1523)), tostring(T.hitTest(mp, 685, 1523)),
+            tostring(T.hitTest(mp, 915, 1523)), tostring(T.hitTest(mp, 1128, 1523)), tostring(T.hitTest(mp, 550, 1523)) }, " "))
+
+    -- 3. sessions: rotation, mapping, phases, every way out puts the rotation back
+    chk(start_tablet("pen"), "ui: pen session")
+    chk(rotation == 1 and S.touch_rot == 1, "ui: pen: rotated clockwise (from portrait)")
+    local sx, sy = T.rawToScreen(0, 0)
+    local tx, ty = T.rawToScreen(1235, 1647)
+    chk(sx == 1647 and sy == 0 and tx == 1 and ty == 1235, "ui: raw -> screen like KOReader's translation (rotation 1)")
+    local ax, ay = T.toArea(raw_of(1647, 1100))
+    chk(ax == 1647 and ay == 926, "ui: a touch below the area (in the bar) maps to the area's edge")
+    T.stop("close"); run_for(300)
+    chk(rotation == 0, "ui: pen: close -> rotation 0 again")
+    rotation = 3
+    chk(start_tablet("pen") and rotation == 3, "ui: started from landscape (3): kept")
+    T.stop("close"); run_for(300)
+    chk(rotation == 3, "ui: and left at 3")
+    rotation = 0
+    -- every way out
+    local exits = {
+        { "EXIT twice", function() local x, y = el_raw("exit"); feed(down(0, x, y)); feed(up(0)); feed(down(0, x, y)); feed(up(0)) end },
+        { "suspend", function() UI:broadcast("Suspend") end },
+        { "KOReader exit", function() inst_fm:onExit() end },
+        { "restart", function() inst_reader:onRestart() end },
+        { "Lua error", function() feed({ ev(EV_ABS, TID, nil) }) end },
+        { "screen closed", function() UI:close(S.widget) end },
+        { "plugin stopped", function() inst_reader:stopPlugin() end },
+    }
+    for _, e in ipairs(exits) do
+        rotation = 2
+        if start_tablet("absmouse") then
+            chk(rotation == 1, e[1] .. ": landscape during the session")
+            e[2](); run_for(300)
+            chk(not S.active and rotation == 2, e[1] .. ": stopped, rotation back to 2 (" .. rotation .. ")")
+        else
+            chk(false, e[1] .. ": could not start")
+        end
+        if S.after then UI:close(S.after) end
+    end
+    -- suspend with the screensaver in charge of the rotation
+    rotation = 2
+    chk(start_tablet("pen") and rotation == 1, "screensaver: session in landscape")
+    Dev.screen_saver_mode = true; Dev.orig_rotation_mode = 1; rotation = 0   -- the screensaver went portrait, will restore 1
+    local rc0 = rot_calls
+    UI:broadcast("Suspend")
+    chk(not S.active and rot_calls == rc0 and Dev.orig_rotation_mode == 2, "screensaver: stop does not rotate under it; its saved rotation becomes ours (2)")
+    rotation = Dev.orig_rotation_mode; Dev.orig_rotation_mode = nil; Dev.screen_saver_mode = false   -- wake (ScreenSaverWidget:onCloseWidget)
+    inst_reader:onOutOfScreenSaver(); inst_reader:onResume()
+    chk(rotation == 2 and S.pending_rotation == nil, "screensaver: after wake rotation 2")
+    run_for(300)
+    chk(start_tablet("pen") and rotation == 1, "screensaver (no saved rotation): session in landscape")
+    Dev.screen_saver_mode = true; Dev.orig_rotation_mode = nil
+    UI:broadcast("Suspend")
+    chk(not S.active and rotation == 1 and S.pending_rotation == 2, "screensaver kept landscape: nothing rotated now, rotation pending")
+    inst_reader:onResume(); run_for(1200)
+    chk(rotation == 1, "Resume while the screensaver still shows: still pending")
+    -- review D2: on the device OutOfScreenSaver comes while screen_saver_mode is still true
+    inst_reader:onOutOfScreenSaver()
+    run_for(50)
+    chk(rotation == 2 and S.pending_rotation == nil, "OutOfScreenSaver (flag still set, as on the device): rotation 2 applied on the next tick")
+    Dev.screen_saver_mode = false
+    rotation = 0
+    run_for(11000)   -- the Resume retries end quietly
+    chk(rotation == 0, "no late rotation from the Resume retries")
+    -- Resume first with the flag set, flag cleared a moment later (no OutOfScreenSaver seen)
+    chk(start_tablet("pen") and rotation == 1, "screensaver 3: session in landscape")
+    Dev.screen_saver_mode = true; Dev.orig_rotation_mode = nil
+    UI:broadcast("Suspend")
+    chk(S.pending_rotation == 0, "screensaver 3: rotation pending")
+    inst_reader:onResume()
+    run_for(600)
+    chk(rotation == 1, "screensaver 3: Resume with the flag set: waits")
+    Dev.screen_saver_mode = false
+    run_for(700)
+    chk(rotation == 0 and S.pending_rotation == nil, "screensaver 3: flag cleared: the Resume retry applies rotation 0")
+    run_for(300)
+
+    -- review D3: the pad screen is closed before the rotation is put back
+    do
+        local seen_open
+        local orig = Screen.setRotationMode
+        Screen.setRotationMode = function(self, m)
+            seen_open = false
+            for _, w in ipairs(UI.stack) do if w.name == "usbtablet_screen" or w == S.widget then seen_open = true end end
+            for _, w in ipairs(UI.stack) do if w.lay and w.lay.kind == "pad" then seen_open = true end end
+            return orig(self, m)
+        end
+        chk(start_tablet("pen") and rotation == 1, "D3: pen session")
+        seen_open = nil
+        T.stop("close")
+        chk(seen_open == false and rotation == 0, "D3: stop closes the pad screen before rotating back (no stale repaint)")
+        Screen.setRotationMode = orig
+        run_for(300)
+    end
+
+    -- Mouse & draw sideways, DRAW on the right
+    G_reader_settings.data.usbtablet_orientation = "landscape"
+    G_reader_settings.data.usbtablet_draw_side = "right"
+    chk(start_tablet("mousedraw") and rotation == 1 and S.area.w == 1648 and S.area.h == 986, "ui: Mouse & draw landscape: area 1648 x 986")
+    chk(lay_ids().draw.x > 824 and lay_ids().exit.x < 824, "ui: DRAW on the right, EXIT on the left")
+    T.stop("close"); run_for(300)
+    chk(rotation == 0, "ui: back to portrait")
+    G_reader_settings.data.usbtablet_orientation = nil
+    G_reader_settings.data.usbtablet_draw_side = nil
+
+    -- plug phase (one-tap sessions): only Cancel and "continue" work; the UDC
+    -- reading "configured" switches to the pad
+    local udc = W .. "/sys/sys/class/udc/fake.usb"
+    os.execute("mkdir -p '" .. udc .. "'")
+    local function udc_state(s) local f = assert(io.open(udc .. "/state", "w")); f:write(s .. "\n"); f:close() end
+    udc_state("not attached")
+    local function plug_session(mode)
+        local fd = T.openFifo()
+        S.from_setup = true
+        return fd and T.openSession(mode, fd)
+    end
+    chk(plug_session("pen") and S.phase == "plug" and lay_ids().cancel and lay_ids().continue and rotation == 1, "plug phase: 'Plug in the cable now', Cancel, sideways already")
+    local n0 = S.frames_sent
+    feed(down(0, raw_of(800, 300))); feed(up(0))
+    chk(S.frames_sent == n0 and S.phase == "plug", "plug phase: touches elsewhere do nothing")
+    udc_state("configured"); run_for(500)
+    chk(S.phase == "active" and lay_ids().draw and S.ever_configured, "plug phase: UDC configured -> the pad screen")
+    feed(down(0, raw_of(800, 300))); feed(up(0))
+    chk(S.frames_sent == n0 + 2, "pad: touches forwarded")
+    udc_state("not attached"); run_for(500)
+    chk(not S.active and rotation == 0, "unplugged (UDC not attached after configured): session ends, rotation back")
+    run_for(100)
+    chk(S.after ~= nil, "unplugged: the after screen")
+    UI:close(S.after)
+    chk(plug_session("mousedraw") and S.phase == "plug", "plug phase again")
+    local cx, cy = el_raw("continue")
+    feed(down(0, cx, cy)); feed(up(0))
+    chk(S.phase == "active", "plug phase: 'Already connected? Tap here' -> the pad")
+    T.stop("close"); run_for(300)
+    chk(plug_session("absmouse") and S.phase == "plug", "plug phase for Cancel")
+    local r0 = restore_runs()
+    local kx, ky = el_raw("cancel")
+    feed(down(0, kx, ky)); feed(up(0))
+    chk(not S.active and rotation == 0, "plug phase: Cancel -> stopped, rotation back")
+    local t0 = mono_s()
+    while restore_runs() == r0 and mono_s() - t0 < 3 do run_for(50) end
+    chk(restore_runs() == r0 + 1, "plug phase: Cancel -> restore.sh ran once")
+    chk(S.after ~= nil, "cancel: the after screen")
+    S.from_setup = false
+
+    -- after screen: unplug -> switching back -> all done
+    local PS = W .. "/sys/sys/class/power_supply/"
+    os.execute("mkdir -p '" .. PS .. "bd71827_ac' '" .. PS .. "bd71827_bat'")
+    local function put(p, v) local f = assert(io.open(p, "w")); f:write(v .. "\n"); f:close() end
+    put(udc .. "/uevent", "USB_UDC_NAME=fake.usb\nUSB_UDC_DRIVER=configfs-gadget")
+    put(PS .. "bd71827_ac/online", "1"); put(PS .. "bd71827_bat/status", "Charging"); udc_state("configured")
+    chk(T.afterState() == "unplug", "after: cable in -> 'Unplug'")
+    put(PS .. "bd71827_ac/online", "0"); put(PS .. "bd71827_bat/status", "Discharging"); udc_state("not attached")
+    chk(T.afterState() == "wait", "after: cable out, stock gadget not back -> 'Switching back'")
+    put(udc .. "/uevent", "USB_UDC_NAME=fake.usb\nUSB_UDC_DRIVER=g_mass_storage")
+    os.execute("mkdir '" .. CFG.restore_lock .. "'")
+    chk(T.afterState() == "wait", "after: restore still running -> 'Switching back'")
+    os.execute("rmdir '" .. CFG.restore_lock .. "'")
+    chk(T.afterState() == "done", "after: all back -> 'All done'")
+    local d0 = #UI.dirty
+    S.after.state = "unplug"; S.after.lay = T.Layout.after(1236, 1648, "unplug")
+    run_for(1200)
+    chk(S.after and S.after.state == "done", "after screen moves to 'All done' by itself")
+    local regions = true
+    local cover = false
+    for i = d0 + 1, #UI.dirty do
+        local g = UI.dirty[i].region
+        if not g then regions = false
+        elseif g.y <= 180 and g.y + g.h >= 180 + 360 then cover = true end   -- the plug icon (portrait: top 180, 360 high)
+    end
+    chk(regions, "after screen: partial refreshes only")
+    chk(cover, "after screen: the refresh covers the old plug icon too (review D4)")
+    local cl = S.after.lay
+    local ce = nil
+    for _, e in ipairs(cl.els) do if e.id == "close" then ce = e end end
+    S.after:onTapScreen(nil, { pos = { x = ce.x + 10, y = ce.y + 10 } })
+    chk(S.after == nil, "after screen: Close")
+
+    -- review D5: a contact that lands and lifts inside one SYN frame
+    chk(start_tablet("mousedraw"), "D5: session")
+    local function blip(x, y)
+        tid_counter = tid_counter + 1
+        feed({ ev(EV_ABS, SLOT, 0), ev(EV_ABS, TID, tid_counter), ev(EV_ABS, X, x), ev(EV_ABS, Y, y), ev(EV_ABS, TID, -1), syn() })
+    end
+    local n5 = S.frames_sent
+    blip(600, 600)
+    chk(S.pad_slot == nil and not S.down and S.frames_sent == n5, "D5: pad blip: not forwarded, pad slot free")
+    local bdx, bdy = el_raw("draw")
+    blip(bdx, bdy)
+    chk(S.draw_slot == nil and S.ink_lock == true, "D5: DRAW blip: slot free, counted as a quick tap (lock)")
+    blip(bdx, bdy)
+    chk(S.draw_slot == nil and S.ink_lock == false, "D5: DRAW blip again: unlocked")
+    feed(down(0, 600, 600)); feed(up(0))
+    chk(S.frames_sent == n5 + 2 and S.pad_slot == nil and not S.down, "D5: the next pad touch is forwarded normally")
+    feed(down(0, bdx, bdy)); feed(down(1, 600, 700))
+    chk(S.down and S.ink_sent, "D5: DRAW still works after blips (held + pad = ink)")
+    feed(up(1)); feed(up(0))
+    T.stop("close"); run_for(300)
+
+    -- 4. the start / settings / more screens
+    menu_items.usb_tablet.callback(); run_for(10)
+    local M = S.menu
+    chk(M ~= nil and M.page == "start" and UI.stack[#UI.stack] == M, "menu: the start screen opens")
+    local function tap_id(id)
+        for _, e in ipairs(M.lay.els) do
+            if e.id == id then M:onTapScreen(nil, { pos = { x = e.x + 5, y = e.y + 5 } }); return true end
+        end
+        return false
+    end
+    local ids_ = {}
+    for _, e in ipairs(M.lay.els) do ids_[e.id] = true end
+    chk(ids_["tile:mousedraw"] and ids_["tile:pen"] and ids_.settings and ids_.more and ids_.close and ids_.status,
+        "menu: tiles Mouse & draw, Pen tablet; Settings, More, close, status line")
+    local status_t = nil
+    for _, e in ipairs(M.lay.els) do if e.id == "status" then status_t = e.texts[1].t end end
+    chk(status_t and status_t:find("cable unplugged", 1, true), "menu: status line says the cable is out: " .. tostring(status_t))
+    tap_id("more")
+    chk(M.page == "more" and (function() for _, e in ipairs(M.lay.els) do if e.id == "tile:absmouse" then return true end end end)(), "menu: More shows Absolute mouse")
+    tap_id("close")
+    chk(M.page == "start", "menu: close on More -> back to start")
+    tap_id("settings")
+    chk(M.page == "settings", "menu: Settings")
+    d0 = #UI.dirty
+    tap_id("opt:2:2")
+    chk(G_reader_settings.data.usbtablet_draw_side == "right", "settings: DRAW side Right saved")
+    local all_row = true
+    for i = d0 + 1, #UI.dirty do
+        local g = UI.dirty[i].region
+        if not g or g.y < 250 + 270 or g.y > 250 + 270 + 80 + 10 then all_row = false end
+    end
+    chk(all_row and #UI.dirty - d0 == 2, "settings: only that row's buttons are refreshed")
+    tap_id("opt:1:4"); tap_id("opt:3:2"); tap_id("opt:4:2"); tap_id("opt:5:2")
+    chk(G_reader_settings.data.usbtablet_mouse_speed == 200 and G_reader_settings.data.usbtablet_orientation == "landscape"
+        and G_reader_settings.data.usbtablet_monitor == "16:10" and G_reader_settings.data.usbtablet_charge_limit == false,
+        "settings: speed 2x, landscape, 16:10, charge limit off saved")
+    local sel = {}
+    for _, e in ipairs(M.lay.els) do if e.inv then sel[e.id] = true end end
+    chk(sel["opt:1:4"] and sel["opt:2:2"] and sel["opt:3:2"] and sel["opt:4:2"] and sel["opt:5:2"] and not sel["opt:5:1"], "settings: the chosen options are shown selected")
+    tap_id("opt:5:1"); tap_id("opt:2:1"); tap_id("opt:3:1"); tap_id("opt:4:1"); tap_id("opt:1:2")
+    chk(G_reader_settings.data.usbtablet_charge_limit == true and G_reader_settings.data.usbtablet_draw_side == "left", "settings: back to defaults")
+    tap_id("close"); tap_id("close")
+    chk(S.menu == nil, "menu: close on start closes it")
+    -- a tile starts its mode (the helper runs: at once)
+    menu_items.usb_tablet.callback(); run_for(10)
+    M = S.menu
+    tap_id("tile:pen"); run_for(20)
+    chk(S.menu == nil and S.active and S.mode == "pen", "menu: the Pen tablet tile starts Pen tablet")
+    T.stop("close"); run_for(300)
+    if S.after then UI:close(S.after) end
+    chk(rotation == 0 and #UI.stack == 0, "ui: done, portrait, nothing left on the stack")
 end
 
 if SCEN == "gone" then
     chk(start_tablet(), "gone: started while helper runs")
-    feed(down(0, 50, 1500))
+    feed(down(0, 50, 1300))
     -- the shell script's kusbtab ends after a few seconds; keepalive keeps writing
     local t0 = mono_s()
     while S.active and mono_s() - t0 < 8 do run_for(50) end
@@ -586,11 +1085,11 @@ if SCEN == "refuse" then
     local expect = ({ nofifo = "helper files are missing", noreader = "helper files are missing",
                       regular = "not a FIFO", symlink = "not a FIFO" })[what]
     chk(msg:find(expect, 1, true) ~= nil, "refuse(" .. what .. "): message: " .. msg)
-    chk(restore_runs() == 0, "refuse(" .. what .. "): restore.sh not run")
+    chk(restore_runs() == 0 and rotation == 0, "refuse(" .. what .. "): restore.sh not run, rotation untouched")
 end
 
 if SCEN == "eagain" then
-    -- a reader that never reads: the FIFO fills (64 KB = 819 frames)
+    -- a reader that never reads: the FIFO fills (64 KB = 682 frames)
     chk(start_tablet(), "eagain: started")
     feed(down(0, 10, 300))
     local t0 = mono_s()
@@ -662,50 +1161,12 @@ if SCEN == "charge" then
     chk(want(true, 90, true, false, false) == false and want(false, 90, true, false, false) == false, "want: limit off: never paused")
     chk(want(true, nil, true, false, true) == false, "want: capacity unreadable: charge")
 
-    -- 2. menu toggle, default ON
-    local item = menu_items.usb_tablet.sub_item_table[4]
-    chk(item and item.text == "Charge limit: 80–40 % (USB)" and type(item.help_text) == "string"
-        and item.help_text:find("80 %", 1, true) and item.help_text:find("40 %", 1, true),
-        "menu: short charge-limit label (round 10), details in help_text: " .. tostring(item and item.text))
-    do  -- every label fits one TouchMenu line (the old 53-char one was cut off)
-        local longest = 0
-        for _, it in ipairs(menu_items.usb_tablet.sub_item_table) do
-            local t = it.text or (it.text_func and it.text_func()) or ""
-            local n = select(2, t:gsub("[^\128-\191]", ""))   -- UTF-8 characters
-            if n > longest then longest = n end
-        end
-        chk(longest <= 28, "menu: every submenu label <= 28 characters (longest " .. longest .. ")")
-    end
-    chk(item and item.checked_func() == true and item.keep_menu_open == true, "menu: charge limit item, ON by default")
-    item.callback()
-    chk(item.checked_func() == false and G_reader_settings.data.usbtablet_charge_limit == false, "menu: toggled OFF, saved")
-    item.callback()
-    chk(item.checked_func() == true and G_reader_settings.data.usbtablet_charge_limit == true, "menu: toggled ON again")
-    local sp = menu_items.usb_tablet.sub_item_table[5]
-    chk(sp and sp.text_func() == "Mousepad speed: 1x" and sp.sub_item_table[2].checked_func(), "menu: mouse speed 1x by default")
-    sp.sub_item_table[4].callback()
-    chk(G_reader_settings.data.usbtablet_mouse_speed == 200 and sp.sub_item_table[4].checked_func(), "menu: speed 2x saved")
-    chk(sp.text_func() == "Mousepad speed: 2x", "menu: label shows 2x")
-    sp.sub_item_table[2].callback()
-
-    local function body_text()
-        local ok, t = pcall(function() return S.widget[1][1][2][1][3].text end)
-        return ok and t or ""
-    end
-    -- 2b. old (marker-less) restore.sh: the screen says the limit is inactive
-    sys(85, "1", "0", "1")
-    CFG.restore = W .. "/restore.sh"
-    chk(start_tablet("mousepad"), "charge: session with an old restore.sh started")
-    chk(body_text():find("Charge limit inactive", 1, true) ~= nil and get(SW) == "1" and not S.chg_paused,
-        "old restore.sh: screen says 'Charge limit inactive', 85 % not paused")
-    T.stop("close"); run_for(1200)
-    CFG.restore = W .. "/restore_c.sh"
+    -- 2. the charge limit is ON by default (the setting is in the Settings screen, tested in "ui")
+    chk(G_reader_settings.data.usbtablet_charge_limit == nil, "charge limit: default (nil) = on")
 
     -- 3. a session on USB
     sys(79, "1", "0", "1")
-    chk(start_tablet("mousepad"), "charge: session started")
-    local body = body_text()
-    chk(body:find("Charge limit on", 1, true) ~= nil and body:find("80", 1, true) ~= nil, "screen: static charge-limit line")
+    chk(start_tablet("mousedraw"), "charge: session started")
     chk(get(SW) == "1" and not S.chg_paused and not exists(marker), "79 %: charging stays on (start check ran)")
     run_for(400)
     chk(S.feeds == 1 and feeds() == 1, "UDC configured + kusbtab running: dead-man fed once at start (" .. feeds() .. ")")
@@ -789,7 +1250,7 @@ if SCEN == "charge" then
 
     -- 4. every way out of a paused session switches charging back on
     local exits = {
-        { "EXIT strip", function() feed(down(0, 600, 50)); feed(up(0)) end },
+        { "EXIT twice", function() local x, y = el_raw("exit"); feed(down(0, x, y)); feed(up(0)); feed(down(0, x, y)); feed(up(0)) end },
         { "suspend", function() UI:broadcast("Suspend") end },
         { "plugin onSuspend", function() inst_reader:onSuspend() end },
         { "KOReader exit", function() inst_fm:onExit() end },
@@ -818,6 +1279,7 @@ if SCEN == "charge" then
         end
         put(SW, "1")
         run_for(1200)   -- let kusbtab reopen the FIFO
+        if S.after then UI:close(S.after) end
     end
 
     -- 4b. writing 1 fails at stop: markers kept for the retries
@@ -873,21 +1335,27 @@ if SCEN == "onetap" then
 
     if case == "ok" then
         local started = start_tablet("pen")
-        chk(not started and S.setup ~= nil and S.setup.screen ~= nil, "onetap ok: no helper -> setup started, progress screen shown")
-        menu_items.usb_tablet.sub_item_table[2].callback(); run_for(10)
-        chk(S.setup and S.setup.mode == "pen", "onetap ok: a second tap during setup is ignored")
+        chk(not started and S.setup ~= nil and S.setup.screen ~= nil, "onetap ok: no helper -> setup started, checklist shown")
+        T.start("absmouse"); run_for(10)
+        chk(S.setup and S.setup.mode == "pen", "onetap ok: a second start during setup is ignored")
+        local d0 = #UI.dirty
+        chk(wait(function() return has("^setup gadget$") end, 60) and S.setup and S.setup.screen and S.setup.screen.row >= 4,
+            "onetap ok: the checklist follows the stages (row " .. tostring(S.setup and S.setup.screen and S.setup.screen.row) .. " at 'gadget')")
+        local parts = true
+        for i = d0 + 1, #UI.dirty do if UI.dirty[i].w == (S.setup and S.setup.screen) and not UI.dirty[i].region then parts = false end end
+        chk(parts, "onetap ok: checklist rows refreshed one by one (no full-screen refresh)")
         chk(wait(function() return S.active end, 60), "onetap ok: session active after all stages")
         chk(S.mode == "pen" and S.setup == nil, "onetap ok: Pen session, setup finished")
-        local body = (pcall(function() return S.widget[1][1][2][1][3].text end)) and S.widget[1][1][2][1][3].text or ""
-        chk(body:find("plug the USB cable", 1, true) ~= nil, "onetap ok: screen says to plug in the cable now")
+        chk(S.phase == "plug" and lay_ids().cancel ~= nil and rotation == 1, "onetap ok: 'Plug in the cable now' (sideways for the pen)")
         chk(os.execute("cmp -s " .. W .. "/kusbtab " .. W .. "/plug_helper/kusbtab") == 0 or
             os.execute("cmp -s " .. W .. "/kusbtab " .. W .. "/plug_helper/kusbtab") == true, "onetap ok: kusbtab copied to tmp")
         -- the PC never configured the gadget; the dead-man's restore ends the helper
         os.execute("sh " .. W .. "/restore.sh koplugin-deadman")
         T.chargeTick()
         chk(not S.active and lastmsg():find("never connected", 1, true) ~= nil, "onetap ok: dead-man fired before plug-in: 'the PC never connected': " .. lastmsg())
+        chk(rotation == 0, "onetap ok: rotation back to portrait")
     elseif case == "fail" then
-        start_tablet("mousepad")
+        start_tablet("mousedraw")
         chk(wait(function() return S.setup == nil end, 60), "onetap fail(" .. tostring(os.getenv("OT_FAIL")) .. "): setup ended")
         local m = lastmsg()
         chk(not S.active and S.fd == nil and handler_is_stock(), "onetap fail: no session")
@@ -933,7 +1401,7 @@ if SCEN == "onetap" then
         T.stop("close")
     elseif case == "stalecancel" then
         -- a cancel dir left by a waiter that died (its pid is not a cancel waiter)
-        start_tablet("mousepad")
+        start_tablet("mousedraw")
         chk(wait(function() return S.active end, 60), "onetap stale cancel dir: not blocked, session active")
         T.stop("close")
     elseif case == "clock" then
@@ -946,10 +1414,37 @@ if SCEN == "onetap" then
         os.time = real_time
         T.stop("close")
     elseif case == "running" then
-        chk(start_tablet("tablet") and S.setup == nil, "onetap running: helper already runs -> session at once")
+        chk(start_tablet("tablet") and S.setup == nil and S.phase == "active", "onetap running: helper already runs -> session (pad) at once")
         T.stop("close")
+    elseif case == "plug" or case == "plugcancel" or case == "plugcfg" then
+        -- round 11: the plug-in screen of a one-tap session
+        start_tablet("mousedraw")
+        chk(wait(function() return S.active end, 60) and S.phase == "plug", "onetap " .. case .. ": session waits for the cable")
+        local udc = W .. "/sys/sys/class/udc/fake.usb/state"
+        if case == "plug" then
+            local cx, cy = el_raw("continue")
+            feed(down(0, cx, cy)); feed(up(0))
+            chk(S.phase == "active" and lay_ids().draw ~= nil, "onetap plug: 'Already connected?' -> the pad")
+            local ex, ey = el_raw("exit")
+            feed(down(0, ex, ey)); feed(up(0)); feed(down(0, ex, ey)); feed(up(0))
+            chk(not S.active, "onetap plug: EXIT twice -> stopped")
+        elseif case == "plugcancel" then
+            local kx, ky = el_raw("cancel")
+            feed(down(0, kx, ky)); feed(up(0))
+            chk(not S.active, "onetap plugcancel: Cancel -> stopped")
+        else
+            local f = io.open(udc, "w"); f:write("configured\n"); f:close()
+            chk(wait(function() return S.phase == "active" end, 5), "onetap plugcfg: UDC 'configured' -> the pad (phase "
+                .. tostring(S.phase) .. ", active " .. tostring(S.active) .. ", " .. tostring(lastmsg()) .. ")")
+            f = io.open(udc, "w"); f:write("not attached\n"); f:close()
+            chk(wait(function() return not S.active end, 5), "onetap plugcfg: unplugged -> stopped")
+        end
+        chk(wait(function() return has("^restore koplugin$") end, 10), "onetap " .. case .. ": restore.sh ran")
+        run_for(100)
+        chk(S.after ~= nil and #UI.messages == nmsg, "onetap " .. case .. ": the after screen, no error message")
+        if S.after then UI:close(S.after) end
     elseif case == "dirty" then
-        start_tablet("mousepad")
+        start_tablet("mousedraw")
         chk(wait(function() return S.active end, 60), "onetap dirty: session active")
         T.stop("close")
     end

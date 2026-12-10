@@ -1,6 +1,6 @@
 local _ = require("gettext")
 return {
-    fullname = _("USB tablet mode"),
-    description = _([[Use your Kindle as a USB touchpad, drawing tablet or pen for your PC. Tools tab, USB tablet mode, then plug in. Tap EXIT at the top to stop.]]),
-    version = "0.3.0",
+    fullname = _("USB tablet"),
+    description = _([[Use your Kindle as a USB mouse with a DRAW button, or as a pen tablet, for your PC. Tools tab, USB tablet, then plug in. Tap EXIT twice to stop.]]),
+    version = "0.4.0",
 }

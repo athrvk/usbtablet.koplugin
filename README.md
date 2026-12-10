@@ -1,19 +1,18 @@
-# usbtablet.koplugin: use your Kindle as a USB touchpad, drawing tablet or pen
+# usbtablet.koplugin: use your Kindle as a USB mouse, drawing pad or pen tablet
 
-A [KOReader](https://github.com/koreader/koreader) plugin and a small helper that turn a **jailbroken Kindle** into a **USB touchpad, drawing tablet or pen** for your PC. Tap once on the Kindle, plug in the cable, and Windows sees a standard USB device. **No driver or app is needed on the computer.**
+A [KOReader](https://github.com/koreader/koreader) plugin and a small helper that turn a **jailbroken Kindle** into a **USB mouse, drawing pad or pen tablet** for your PC. Tap once on the Kindle, plug in the cable, and Windows sees a standard USB device. **No driver or app is needed on the computer.**
 
 > **Experimental. Read the warnings first.** This swaps the Kindle's USB gadget at runtime. It has been tried on exactly one device. A mistake can reboot your Kindle.
 
 ## Features
 
-- **One-tap start** from the Kindle menu. No terminal or PC commands.
-- **Pen mode:** Windows sees a pen (Windows Ink), so you can draw and handwrite. No pressure sensitivity.
-- **Mousepad mode:** slide to move the cursor, like a laptop touchpad.
-- **Tablet mode:** the Kindle's screen maps to your whole PC screen.
-- **Mousepad speed** setting (0.5x to 3x) in the menu. The Kindle adds no acceleration of its own; your PC's pointer settings apply.
-- **Tap to click**, double tap to double-click, tap-then-slide to drag.
-- **Charge limit** (USB only, on by default): while a session runs, charging pauses at 80% and resumes at 40%, so a Kindle left plugged in doesn't sit full.
-- On-screen **EXIT** bar. Unplugging or pressing the power button also exits and restores normal USB.
+- **Mouse & draw:** the whole screen is a touchpad. Slide to move, tap to click, double tap to double-click, tap-then-slide to drag. **Hold DRAW** with one thumb and slide to draw, or tap DRAW to lock it on. Works upright or sideways.
+- **Pen tablet:** Windows sees a pen (Windows Ink). Each spot on the Kindle is a spot on your monitor, in the monitor's shape so nothing is stretched. Slide to aim, hold DRAW to draw. Held sideways. No pressure sensitivity.
+- **Absolute mouse** (under More): the same mapping, but as a mouse, for apps that don't work well with a pen.
+- **One-tap start** with a setup checklist. No terminal or PC commands.
+- **Settings:** mouse speed, DRAW button side, portrait or landscape, monitor shape (16:9, 16:10, stretch) and charge limit.
+- **Charge limit** (USB only, on by default): while a session runs, charging pauses at 80% and resumes at 40%.
+- **EXIT** (tap twice), unplugging or the power button ends the session and restores normal USB.
 - Nothing starts at boot and nothing is installed into the system. A reboot returns the Kindle to stock USB.
 
 ## Tested on
@@ -26,9 +25,9 @@ A [KOReader](https://github.com/koreader/koreader) plugin and a small helper tha
 | KOReader | v2026.07.1 (kindlehf) |
 | Host | Windows 11 |
 
-Verified on hardware: one-tap start, Pen mode, USB detection, cursor control from real touches in Mousepad and Tablet modes, tap to click in Mousepad mode, the charge limit pausing at 80% over USB, a session lasting past 10 minutes, and automatic restore on unplug and on the power button.
+Verified on hardware: the new Mouse & draw screen (v0.4.0). With earlier versions: one-tap start, pen input, USB detection, the charge limit pausing at 80% over USB, a session lasting past 10 minutes, and automatic restore on unplug and on the power button.
 
-**Not yet verified on hardware:** the Mousepad speed setting, charging resuming at 40%, and tap to click in Tablet mode (tested on a PC only). macOS and Linux hosts are untested.
+**Not yet verified on hardware:** Pen tablet and Absolute mouse in their new v0.4.0 form, screen rotation being restored after sleep, and charging resuming at 40%. macOS and Linux hosts are untested.
 
 Other Kindle models will probably need changes: the scripts expect the `mtu3` USB controller, a stock `usb_f_fs.ko` module, the stock `g_mass_storage` gadget and a 1236x1648 touch panel.
 
@@ -48,15 +47,17 @@ Other Kindle models will probably need changes: the scripts expect the `mtu3` US
 
 ## Use
 
-1. With the cable **unplugged**, open **Tools → USB tablet mode** and tap **Start: Mousepad**, **Start: Tablet** or **Start: Pen**.
+1. With the cable **unplugged**, open **Tools → USB tablet** and tap **Mouse & draw** or **Pen tablet**.
 2. Wait until the Kindle says to plug in the USB cable, then plug it into your computer.
-3. When done, tap **EXIT** and unplug.
+3. When done, tap **EXIT** twice and unplug.
+
+The **Right** button in Mouse & draw is shown but does nothing yet.
 
 If setup fails, or you cancel it, the Kindle restores normal USB by itself. A safety timer also restores it within 10 minutes if KOReader hangs or the connection drops. The setup scripts can still be run by hand over SSH; see the comments at the top of `helper/setup.sh`.
 
 ## Charge limit
 
-Toggle **Charge limit (USB only)** in the **USB tablet mode** menu. It only acts while a session is running. Charging is switched back on when you exit or unplug, and a reboot resets it. Wireless (Qi) charging is not affected.
+Toggle **Charge limit** in the plugin's **Settings** screen. It only acts while a session is running. Charging is switched back on when you exit or unplug, and a reboot resets it. Wireless (Qi) charging is not affected.
 
 ## How it works
 
@@ -85,7 +86,7 @@ Reboot the Kindle, then delete `koreader/plugins/usbtablet.koplugin`.
 
 ## Keywords
 
-Kindle as drawing tablet, Kindle as pen tablet, Kindle USB touchpad, Kindle as mouse, e-ink graphics tablet, Kindle Paperwhite jailbreak, KOReader plugin, USB HID gadget, FunctionFS.
+Kindle as drawing tablet, Kindle drawing pad, Kindle as pen tablet, Kindle USB touchpad, Kindle as mouse, e-ink graphics tablet, Kindle Paperwhite jailbreak, KOReader plugin, USB HID gadget, FunctionFS.
 
 ## License
 

@@ -388,7 +388,10 @@ static void check_collections(void)
 		make_pen_report(rr, PEN_INRANGE, 1, 2);
 		CHECK(rr[1] == PEN_INRANGE && rr[6] == 0 && rr[7] == 0, "pen report: hover = in range only, pressure 0");
 		make_pen_report(rr, 0xFF, 1, 2);
-		CHECK(rr[1] == (PEN_TIP | PEN_INRANGE), "pen report: barrel/padding bits never set");
+		CHECK(rr[1] == (PEN_TIP | PEN_BARREL | PEN_INRANGE), "pen report: padding bits never set (round 11: the barrel bit may be)");
+		make_pen_report(rr, PEN_INRANGE | PEN_BARREL, 1, 2);
+		CHECK(rr[1] == (PEN_INRANGE | PEN_BARREL) && report_state(rr) == (PEN_INRANGE | PEN_BARREL) && rr[6] == 0,
+		      "pen report: barrel without the tip = an edge of its own, pressure 0");
 		CHECK(PEN_PRESSURE > 0 && PEN_PRESSURE <= PEN_PRESSURE_MAX, "constant pressure inside the logical range");
 	}
 	/* negative: the parser sees a global leak (a pen block without its own

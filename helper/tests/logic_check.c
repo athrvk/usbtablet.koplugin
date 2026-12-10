@@ -985,28 +985,34 @@ static void queue_tests(void)
 	memset(&A, 0, sizeof A);
 }
 
-/* ===================== round 10: Pen mode ============================== */
+/* ===================== Pen mode (round 10; hover pen round 11) ========= */
 
-/* 'P' records: is every state change legal, and do tip-up / out-of-range
- * carry the last position? (0 -> IN -> IN|TIP -> IN -> 0; moves only with
- * the tip down). Returns 1 if fine; *final = last pen state. */
+/* 'P' records: is every state change legal, and do the edges carry the
+ * last position? States: 0, IN, IN|TIP, IN|BAR, IN|BAR|TIP. Moves only in
+ * IN and IN|TIP. Returns 1 if fine; *final = last pen state. */
 static int pen_seq_ok(int from, int *final)
 {
 	int i, cur = 0, lx = -1, ly = -1, ok = 1;
+	const int IN = PEN_INRANGE, TIP = PEN_TIP, BAR = PEN_BARREL;
 	for (i = from; i < nr; i++) {
-		int f;
+		int f, same;
 		if (R[i].k != 'P') continue;
 		f = R[i].btn;
+		same = R[i].x == lx && R[i].y == ly;
 		if (f == cur) {                          /* a move */
-			if (f != (PEN_TIP | PEN_INRANGE)) ok = 0;
+			if (f != IN && f != (IN | TIP)) ok = 0;
 		} else if (cur == 0) {
-			if (f != PEN_INRANGE) ok = 0;    /* never straight to the tip */
-		} else if (cur == PEN_INRANGE) {
-			if (f == 0 && (R[i].x != lx || R[i].y != ly)) ok = 0;
-			if (f != 0 && f != (PEN_TIP | PEN_INRANGE)) ok = 0;
-			if (f == (PEN_TIP | PEN_INRANGE) && (R[i].x != lx || R[i].y != ly)) ok = 0;
-		} else {                                 /* tip down */
-			if (f != PEN_INRANGE || R[i].x != lx || R[i].y != ly) ok = 0;
+			if (f != IN) ok = 0;             /* never straight to the tip */
+		} else if (cur == IN) {
+			if (!same || (f != 0 && f != (IN | TIP) && f != (IN | BAR))) ok = 0;
+		} else if (cur == (IN | TIP)) {
+			if (!same || f != IN) ok = 0;
+		} else if (cur == (IN | BAR)) {
+			if (!same || (f != (IN | BAR | TIP) && f != IN)) ok = 0;
+		} else if (cur == (IN | BAR | TIP)) {
+			if (!same || (f != (IN | BAR) && f != IN)) ok = 0;
+		} else {
+			ok = 0;
 		}
 		cur = f; lx = R[i].x; ly = R[i].y;
 	}
@@ -1014,10 +1020,15 @@ static int pen_seq_ok(int from, int *final)
 	return ok;
 }
 
+/* one frame with an ink level */
+static void tfi(int down, int x, int y, int ink, int64_t t) { tap_frame_ink(&TT, &REC, down, x, y, SX(x), SY(y), ink, t, NULL); }
+static int count_flags(int from, int flags) { int i, n = 0; for (i = from; i < nr; i++) n += R[i].k == 'P' && R[i].btn == flags; return n; }
+
 static void pen_tests(void)
 {
 	int fin, i, j0;
 	unsigned seed = 12345;
+	const int IN = PEN_INRANGE, TIP = PEN_TIP, BAR = PEN_BARREL;
 
 	CHECK(fifo_ctl_mode((int32_t)(FIFO_CTL_MAGIC | MODE_PEN)) == MODE_PEN &&
 	      fifo_ctl_mode((int32_t)(FIFO_CTL_MAGIC | (15 << 8) | MODE_PEN)) == MODE_PEN &&
@@ -1037,63 +1048,140 @@ static void pen_tests(void)
 		CHECK(rx.bad == 0 && rx.ctl == 1, "Pen control frame accepted (no resync)");
 	}
 
-	/* a stroke: in range at the landing point, tip down there, moves, tip
-	 * up at the last position, out of range there; no tap logic */
+	/* round 11: a finger slides = HOVER (in range, tip up), no tip */
 	reset_tap(0, 200);
 	tap_set_pmode(&TT, &REC, MODE_PEN);
 	CHECK(TT.pen == 1 && TT.rel == 0, "Pen mode set");
 	nr = 0;
-	tf(1, 100, 100, 0);
-	CHECK(nr == 2 && R[0].k == 'P' && R[0].btn == PEN_INRANGE && R[0].x == SX(100) &&
-	      R[1].btn == (PEN_TIP | PEN_INRANGE) && R[1].x == SX(100) && R[1].y == SY(100),
-	      "pen down: IN RANGE, then TIP DOWN, both at the landing point");
-	tf(1, 110, 120, 12);
-	CHECK(nr == 3 && R[2].btn == (PEN_TIP | PEN_INRANGE) && R[2].x == SX(110) && R[2].y == SY(120), "slide: tip-down move");
-	tf(1, 110, 120, 62);
+	tfi(1, 100, 100, 0, 0);
+	CHECK(nr == 1 && R[0].k == 'P' && R[0].btn == IN && R[0].x == SX(100) && R[0].y == SY(100),
+	      "hover pen: contact = IN RANGE at the landing point, tip up");
+	tfi(1, 110, 120, 0, 12); tfi(1, 200, 220, 0, 300);
+	CHECK(nr == 3 && R[1].btn == IN && R[2].btn == IN && R[2].x == SX(200), "slide: hover moves, tip stays up");
+	tfi(1, 200, 220, 0, 350);
 	CHECK(nr == 3, "keepalive at the same spot: nothing new");
-	tf(0, 115, 125, 70);
-	CHECK(nr == 6 && R[3].btn == (PEN_TIP | PEN_INRANGE) && R[3].x == SX(115) && R[3].y == SY(125) &&
-	      R[4].btn == PEN_INRANGE && R[4].x == SX(115) && R[4].y == SY(125) &&
-	      R[5].btn == 0 && R[5].x == SX(115) && R[5].y == SY(125),
-	      "lift frame that moved: tip-down move there first, then TIP UP and OUT OF RANGE at that last tip-down position");
-	CHECK(pen_seq_ok(0, &fin) && fin == 0 && TT.pflags == 0, "stroke sequence legal, pen ends out of range");
-	CHECK(count_k('A') == 0 && count_k('B') == 0 && count_k('M') == 0 && tap_due(&TT) == -1 && TT.strokes == 1 && TT.clicks == 0,
-	      "Pen: no mouse reports, no click timer, no tap logic");
+	tfi(0, 205, 225, 0, 400);
+	CHECK(nr == 5 && R[3].btn == IN && R[3].x == SX(205) && R[4].btn == 0 && R[4].x == SX(205),
+	      "lift after a slide: last position, then OUT OF RANGE there; no tip at all");
+	CHECK(count_flags(0, IN | TIP) == 0 && TT.clicks == 0 && tap_due(&TT) == -1 && pen_seq_ok(0, &fin) && fin == 0,
+	      "slide: no tip, no click, no timer, legal, ends out of range");
+	CHECK(count_k('A') == 0 && count_k('B') == 0 && count_k('M') == 0, "Pen: no mouse reports");
 
-	/* a quick tap is just a short stroke (Windows: pen tap), and a long
-	 * still press stays a pressed tip (no tap timing at all) */
+	/* quick tap = pen tap: tip down at the last hover point on lift, up 50 ms later, then out */
 	nr = 0;
-	tf(1, 300, 300, 1000); tf(0, 300, 300, 1040);
-	CHECK(nr == 4 && pen_seq_ok(0, &fin) && fin == 0 && tap_due(&TT) == -1, "quick tap: in, tip, up, out; no timer");
+	tfi(1, 300, 300, 0, 1000); tfi(1, 305, 302, 0, 1030); tfi(0, 306, 303, 0, 1080);
+	CHECK(TT.pflags == (IN | TIP) && R[nr - 1].why && !strcmp(R[nr - 1].why, "pen tap: tip down") &&
+	      R[nr - 1].x == SX(305) && tap_due(&TT) == 1130, "quick tap: tip down on lift at the last hover position, release due +50 ms");
+	tap_tick(&TT, &REC, 1129);
+	CHECK(TT.pflags == (IN | TIP), "tap: tip still down at +49 ms");
+	tap_tick(&TT, &REC, 1130);
+	CHECK(TT.pflags == 0 && R[nr - 2].btn == IN && R[nr - 1].btn == 0 && pen_seq_ok(0, &fin) && fin == 0 && TT.clicks == 1,
+	      "tap: tip up, then out of range at +50 ms (1 click)");
+	/* tap limits: 250 ms or 25 units = no tap */
 	nr = 0;
-	hold(400, 400, 2000, 3000);
-	CHECK(nr == 2 && TT.pflags == (PEN_TIP | PEN_INRANGE), "1 s still press: tip stays down");
-	tf(0, 400, 400, 3020);
-	CHECK(pen_seq_ok(0, &fin) && fin == 0, "and comes up on lift");
+	tfi(1, 300, 300, 0, 2000); tfi(0, 300, 300, 0, 2250);
+	CHECK(count_flags(0, IN | TIP) == 0 && TT.pflags == 0, "250 ms contact: no pen tap");
+	nr = 0;
+	tfi(1, 300, 300, 0, 3000); tfi(1, 315, 320, 0, 3050); tfi(0, 300, 300, 0, 3100);
+	CHECK(count_flags(0, IN | TIP) == 0, "moved 25 units and came back: no pen tap");
+	/* a new contact during the tap's hold ends the hold first */
+	nr = 0;
+	tfi(1, 400, 400, 0, 4000); tfi(0, 400, 400, 0, 4050);
+	tfi(1, 600, 600, 0, 4070);
+	CHECK(TT.pflags == IN && R[nr - 1].x == SX(600) && tap_due(&TT) == -1 && pen_seq_ok(0, &fin),
+	      "new contact during a tap hold: tip up first, then hover at the new point");
+	tfi(0, 600, 600, 0, 4500);
 
-	/* aborts: never a stuck tip */
+	/* ink (DRAW active): tip down while the finger is down */
+	nr = 0;
+	tfi(1, 100, 100, 1, 5000);
+	CHECK(nr == 2 && R[0].btn == IN && R[1].btn == (IN | TIP) && R[1].x == SX(100), "ink at landing: IN RANGE, then TIP DOWN at the landing point");
+	tfi(1, 120, 100, 1, 5020); tfi(1, 140, 100, 1, 5040);
+	CHECK(TT.pflags == (IN | TIP) && R[nr - 1].btn == (IN | TIP) && R[nr - 1].x == SX(140), "ink: tip-down moves");
+	tfi(1, 150, 100, 0, 5060);                     /* DRAW released mid-contact */
+	CHECK(R[nr - 2].btn == (IN | TIP) && R[nr - 2].x == SX(150) && R[nr - 1].btn == IN && R[nr - 1].x == SX(150) &&
+	      TT.strokes >= 1, "DRAW released: the move goes out with the tip, then TIP UP there; still hovering");
+	tfi(1, 170, 100, 0, 5080);
+	CHECK(R[nr - 1].btn == IN && R[nr - 1].x == SX(170), "then hover again");
+	tfi(1, 170, 110, 1, 5100);                     /* DRAW pressed again */
+	CHECK(R[nr - 2].btn == IN && R[nr - 2].y == SY(110) && R[nr - 1].btn == (IN | TIP) && R[nr - 1].y == SY(110),
+	      "DRAW pressed mid-contact: hover move there, then TIP DOWN at the same point");
+	tfi(0, 175, 112, 1, 5120);
+	CHECK(TT.pflags == 0 && pen_seq_ok(0, &fin) && fin == 0 && tap_due(&TT) == -1 && count_flags(0, IN | TIP) >= 2,
+	      "lift with ink: last tip move, tip up, out; legal; no tap after ink");
+	/* a short contact with ink is never also a pen tap */
+	nr = 0;
+	tfi(1, 500, 500, 1, 6000); tfi(0, 500, 500, 1, 6040);
+	CHECK(tap_due(&TT) == -1 && TT.pflags == 0 && count_flags(0, IN | TIP) == 1, "short ink contact: one tip down/up, no extra tap");
+	/* ink while no finger: nothing at all */
+	nr = 0;
+	tfi(0, 500, 500, 1, 7000); tfi(0, 500, 500, 0, 7050);
+	CHECK(nr == 0, "DRAW without a pad finger: nothing sent");
+
+	/* barrel click (Right): hover, then right click at the hover point */
+	nr = 0;
+	tfi(1, 700, 700, 0, 8000);
+	CHECK(tap_cmd(&TT, &REC, CTL_BARREL, 8010) == 1, "barrel while hovering: accepted");
+	CHECK(R[nr - 2].btn == (IN | BAR) && R[nr - 1].btn == (IN | BAR | TIP) && R[nr - 1].x == SX(700) && tap_due(&TT) == 8060,
+	      "barrel: BARREL, then BARREL+TIP at the hover point, release due +50 ms");
+	tfi(1, 720, 700, 0, 8030);
+	CHECK(R[nr - 1].btn == (IN | BAR | TIP), "barrel hold: hover moves held back");
+	tap_tick(&TT, &REC, 8060);
+	CHECK(R[nr - 3].btn == (IN | BAR) && R[nr - 2].btn == IN && R[nr - 1].btn == IN && R[nr - 1].x == SX(720) && TT.pflags == IN,
+	      "barrel release: tip up, barrel up, then the held hover move; still in range (finger down)");
+	tfi(0, 720, 700, 0, 8100);
+	CHECK(pen_seq_ok(0, &fin) && fin == 0, "barrel with a finger: legal, ends out of range");
+	/* barrel with no finger on the pad: in range at the last point, click, out */
+	nr = 0;
+	CHECK(tap_cmd(&TT, &REC, CTL_BARREL, 9000) == 1 && R[0].btn == IN && R[0].x == SX(720), "barrel, no finger: IN RANGE at the last position first");
+	tap_tick(&TT, &REC, 9050);
+	CHECK(TT.pflags == 0 && pen_seq_ok(0, &fin) && fin == 0 && TT.bclicks == 2, "barrel, no finger: ends out of range");
+	/* barrel while inking: ignored */
+	tfi(1, 100, 100, 1, 9500);
+	j0 = nr;
+	CHECK(tap_cmd(&TT, &REC, CTL_BARREL, 9510) == 0 && nr == j0, "barrel while the tip is down for ink: ignored");
+	CHECK(tap_cmd(&TT, &REC, CTL_CLICK, 9510) == 0 && nr == j0, "Left click command in Pen: ignored");
+	tfi(0, 100, 100, 1, 9520);
+	/* abort during a barrel hold: tip and barrel released, out */
+	nr = 0;
+	tap_cmd(&TT, &REC, CTL_BARREL, 9600);
+	tabort(100, 100, 9610, "FIFO writer gone");
+	CHECK(TT.pflags == 0 && tap_due(&TT) == -1 && pen_seq_ok(0, &fin) && fin == 0, "abort during a barrel click: released, out of range, no timer");
+	/* a barrel before any position: the middle of the screen */
+	reset_tap(0, 200);
+	tap_set_pmode(&TT, &REC, MODE_PEN);
+	nr = 0;
+	tap_cmd(&TT, &REC, CTL_BARREL, 0);
+	CHECK(R[0].x == HID_MAX / 2 && R[0].y == HID_MAX / 2, "barrel before any touch: at the middle");
+	tap_tick(&TT, &REC, 100);
+
+	/* aborts: never a stuck tip (ink stroke) */
 	{
 		static const char *whys[] = { "silence watchdog", "FIFO writer gone", "FIFO garbage/misaligned: pen up, resync",
 					      "stale partial FIFO record dropped: pen up", "touch state resync" };
 		for (i = 0; i < 5; i++) {
 			unsigned a0 = TT.aborts;
 			nr = 0;
-			tf(1, 500, 500, 0); tf(1, 520, 530, 10);
+			tfi(1, 500, 500, 1, 0); tfi(1, 520, 530, 1, 10);
 			tabort(520, 530, 20, whys[i]);
-			CHECK(nr == 5 && R[3].btn == PEN_INRANGE && R[3].x == SX(520) && R[4].btn == 0 && R[3].why == whys[i] &&
-			      TT.pflags == 0 && TT.aborts == a0 + 1 && pen_seq_ok(0, &fin),
-			      "abort '%s': tip up, out of range, counted", whys[i]);
+			CHECK(nr == 5 && R[3].btn == IN && R[3].x == SX(520) && R[4].btn == 0 && R[3].why == whys[i] &&
+			      TT.pflags == 0 && TT.aborts == a0 + 1 && TT.ink == 0 && pen_seq_ok(0, &fin),
+			      "abort '%s' while inking: tip up, out of range, ink cleared, counted", whys[i]);
 		}
 		nr = 0;
-		tabort(0, 0, 30, "silence watchdog");
+		tfi(1, 500, 500, 0, 100);
+		tabort(500, 500, 110, "silence watchdog");
+		CHECK(nr == 2 && R[1].btn == 0, "abort while hovering: out of range");
+		nr = 0;
+		tabort(0, 0, 130, "silence watchdog");
 		CHECK(nr == 0, "abort while out of range: nothing sent");
 	}
 
 	/* mode changes release the OLD mode first, in every direction */
 	nr = 0;
-	tf(1, 200, 200, 0);
+	tfi(1, 200, 200, 1, 0);
 	tap_set_pmode(&TT, &REC, MODE_TABLET);
-	CHECK(nr == 4 && R[2].btn == PEN_INRANGE && R[3].btn == 0 && TT.pen == 0 && TT.rel == 0 && TT.pflags == 0,
+	CHECK(nr == 4 && R[2].btn == IN && R[3].btn == 0 && TT.pen == 0 && TT.rel == 0 && TT.pflags == 0,
 	      "Pen -> Tablet with the tip down: tip up, out of range, then Tablet");
 	nr = 0;
 	tf(1, 100, 100, 100); tf(0, 100, 100, 150); tap_tick(&TT, &REC, 200);
@@ -1115,49 +1203,346 @@ static void pen_tests(void)
 	tap_set_pmode(&TT, &REC, MODE_PEN);
 	CHECK(TT.btn == 0 && R[nr - 1].k == 'B' && R[nr - 1].btn == 0, "Mousepad -> Pen mid-drag: relative button released");
 	nr = 0;
-	tf(1, 300, 300, 300);
+	tfi(1, 300, 300, 1, 300);
 	tap_set_pmode(&TT, &REC, MODE_MOUSE);
 	CHECK(TT.rel == 1 && TT.pen == 0 && TT.pflags == 0 && pen_seq_ok(0, &fin) && fin == 0, "Pen -> Mousepad with the tip down: pen lifted");
 	tap_set_pmode(&TT, &REC, MODE_MOUSE);
 	CHECK(TT.rel == 1, "same mode again: no-op");
+	/* round 11: the plugin's stop = the same mode record, then the lift:
+	 * a short touch cut off that way is never a click / pen tap */
+	reset_tap(1, 200);
+	tap_set_pmode(&TT, &REC, MODE_MOUSE);
+	nr = 0;
+	tf(1, 300, 300, 1000);
+	tap_set_pmode(&TT, &REC, MODE_MOUSE);
+	tf(0, 300, 300, 1060); tap_tick(&TT, &REC, 1200);
+	CHECK(nr == 0 && TT.btn == 0 && tap_due(&TT) == -1, "Mousepad: same-mode record mid-tap, then lift: no click");
+	reset_tap(0, 200);
+	tap_set_pmode(&TT, &REC, MODE_PEN);
+	nr = 0;
+	tfi(1, 300, 300, 0, 2000);
+	tap_set_pmode(&TT, &REC, MODE_PEN);
+	tfi(0, 300, 300, 0, 2060); tap_tick(&TT, &REC, 2200);
+	CHECK(count_flags(0, TIP | IN) == 0 && TT.pflags == 0 && pen_seq_ok(0, &fin) && fin == 0 && TT.pen == 1,
+	      "Pen: same-mode record mid-hover, then lift: out of range, no pen tap");
+	nr = 0;
+	tfi(1, 300, 300, 1, 2300);
+	tap_set_pmode(&TT, &REC, MODE_PEN);
+	CHECK(TT.pflags == 0 && TT.ink == 0 && pen_seq_ok(0, &fin) && fin == 0, "Pen: same-mode record while drawing: tip up, out of range");
+	tfi(0, 300, 300, 0, 2350);
+	tap_set_pmode(&TT, &REC, MODE_MOUSE);
 	/* the round-8 interface still switches Tablet/Mousepad, and leaves Pen */
 	tap_set_pmode(&TT, &REC, MODE_PEN);
 	tap_set_mode(&TT, &REC, 0);
 	CHECK(TT.pen == 0 && TT.rel == 0, "tap_set_mode(rel 0) from Pen: Tablet");
 
-	/* fuzz: random downs, moves, lifts, aborts and mode changes; the pen
-	 * sequence is always legal and every run ends out of range */
+	/* fuzz: random downs, moves, lifts, ink toggles, barrel/click commands,
+	 * ticks, aborts and mode changes; the pen sequence is always legal,
+	 * the tip is only ever down with ink, a tap or a barrel click, and every
+	 * run ends out of range with no mouse button held */
 	{
-		int bad = 0, k, x = 600, y = 800, down = 0, mode = MODE_PEN;
+		int bad = 0, k, x = 600, y = 800, down = 0, ink = 0, mode = MODE_PEN;
 		int64_t t = 0;
 		reset_tap(0, 200);
 		tap_set_pmode(&TT, &REC, MODE_PEN);
-		for (k = 0; k < 20000; k++) {
+		for (k = 0; k < 40000; k++) {
 			unsigned r;
 			seed = seed * 1103515245u + 12345u;
 			r = (seed >> 16) % 100;
 			t += 7;
 			if (nr > 400) {                  /* keep the recorder small */
 				if (!pen_seq_ok(0, &fin)) bad++;
-				/* restart the check from a clean state */
 				tabort(x, y, t, "fuzz checkpoint");
 				tap_tick(&TT, &REC, t + 100);
+				if (TT.pflags || TT.btn) bad++;
 				nr = 0;
-				down = 0;
+				down = 0; ink = 0;
 				continue;
 			}
-			if (r < 50) { x = (x + (int)(seed % 21) - 10 + 1236) % 1236; y = (y + (int)(seed % 17) - 8 + 1648) % 1648; tf(down = 1, x, y, t); }
-			else if (r < 70) { tf(down = 0, x, y, t); }
-			else if (r < 80) { tabort(x, y, t, "fuzz abort"); down = 0; }
+			if (r < 45) { x = (x + (int)(seed % 21) - 10 + 1236) % 1236; y = (y + (int)(seed % 17) - 8 + 1648) % 1648; tfi(down = 1, x, y, ink, t); }
+			else if (r < 60) { tfi(down = 0, x, y, ink, t); }
+			else if (r < 68) { ink = !ink; tfi(down, x, y, ink, t); }
+			else if (r < 72) { tap_cmd(&TT, &REC, CTL_BARREL, t); }
+			else if (r < 76) { tap_cmd(&TT, &REC, CTL_CLICK, t); }
+			else if (r < 82) { tabort(x, y, t, "fuzz abort"); down = 0; }
 			else if (r < 85) { mode = 1 + (int)(seed % 3); tap_set_pmode(&TT, &REC, mode); down = 0; }
 			else tap_tick(&TT, &REC, t);
-			(void)down;
+			/* the tip is never down without ink/tap/barrel: with no
+			 * finger and no click hold, the pen is up */
+			if (TT.pen && !TT.fdown && !TT.up_pending && TT.pflags) bad++;
+			if (TT.pen && (TT.pflags & PEN_TIP) && !TT.up_pending && !TT.ink) bad++;
+			if (!TT.pen && TT.btn && !TT.fdown && !TT.up_pending) bad++;
 		}
 		tap_set_pmode(&TT, &REC, MODE_PEN);
 		tabort(x, y, t + 10, "fuzz end");
 		if (!pen_seq_ok(0, &fin)) bad++;
-		CHECK(bad == 0 && TT.pflags == 0, "fuzz (20000 steps, all modes): pen sequences legal, ends out of range (%d bad)", bad);
+		CHECK(bad == 0 && TT.pflags == 0, "fuzz (40000 steps, all modes, ink, barrel, click): pen sequences legal, tip only with ink/tap/barrel, never held without a finger, ends out of range (%d bad)", bad);
 	}
+}
+
+/* ===================== round 11: DRAW (ink), Left, Right, ranges ======= */
+
+static int last_ink, cmd_log[16], cmd_n, cmd_at_frames[16];
+static void on_frame_ink(struct touch *t, const char *why)
+{
+	on_frame(t, why);
+	last_ink = t->ink;
+}
+static void on_cmd(int cmd) { if (cmd_n < 16) { cmd_at_frames[cmd_n] = nframes; cmd_log[cmd_n++] = cmd; } }
+static size_t ctl(uint8_t *b, int mm, int ss) { return rec(b, EV_MSC, MSC_RAW, (int32_t)(FIFO_CTL_MAGIC | (unsigned)(ss << 8) | (unsigned)mm)); }
+
+/* review D1 (round 11): the plugin's stop goes through the real FIFO path:
+ * [mode record, SYN] then the lift frame (no ink record). Before the fix,
+ * the mode frame's SYN read as ink 1 -> 0 with the finger still down, so the
+ * tap layer saw a NEW contact and the lift became a click / pen tap. */
+static int64_t e2e_now;
+static void e2e_frame(struct touch *t, const char *why)
+{
+	int hx, hy;
+	touch_scaled(t, &hx, &hy);
+	tap_frame_ink(&TT, &REC, t->down, t->raw_x, t->raw_y, hx, hy, t->ink, e2e_now, why);
+}
+static void e2e_mode(int m) { tap_set_pmode(&TT, &REC, m); }
+static void e2e_send(struct fifo_rx *rx, struct touch *t, const uint8_t *b, size_t n, int64_t now)
+{
+	e2e_now = now;
+	fifo_feed(rx, t, b, n, now, e2e_frame);
+	fifo_drained(rx);
+	tap_tick(&TT, &REC, now);
+}
+static void r11_stop_e2e_tests(void)
+{
+	struct fifo_rx rx;
+	struct touch t;
+	uint8_t b[256];
+	size_t n;
+	int mode, ink, i, fin, held;
+	const int IN = PEN_INRANGE, TIP = PEN_TIP;
+	void (*old)(int) = fifo_ctl_hook;
+	fifo_ctl_hook = e2e_mode;
+	for (mode = MODE_TABLET; mode <= MODE_PEN; mode++) {
+		for (ink = 0; ink <= 1; ink++) {
+			for (held = 0; held <= 1; held++) {
+				int a0, clicks = 0, tips = 0;
+				fresh(&rx, &t);
+				reset_tap(mode == MODE_MOUSE, 100);
+				n = ctl(b, mode, 10); n += rec(b + n, EV_SYN, SYN_REPORT, 0);
+				e2e_send(&rx, &t, b, n, 1000);
+				/* a touch: with DRAW (ink) or not, short (60 ms) or held (400 ms) */
+				for (i = 0; i <= (held ? 8 : 1); i++) {
+					n = 0;
+					if (ink) n += ctl(b, CTL_INK_ON, 0);
+					n += frame(b + n, 7, 500 + (held ? i : 0), 600);
+					e2e_send(&rx, &t, b, n, 1100 + 50 * i);
+				}
+				a0 = nr;
+				/* stop(): mode frame, then the lift frame without ink */
+				n = ctl(b, mode, 10); n += rec(b + n, EV_SYN, SYN_REPORT, 0);
+				e2e_send(&rx, &t, b, n, 1600);
+				n = frame(b, -1, 500, 600);
+				e2e_send(&rx, &t, b, n, 1601);
+				for (i = 0; i < 10; i++) e2e_send(&rx, &t, b, 0, 1700 + 100 * i);
+				for (i = a0; i < nr; i++) {
+					if ((R[i].k == 'A' || R[i].k == 'B') && R[i].btn) clicks++;
+					if (R[i].k == 'P' && (R[i].btn & TIP)) tips++;
+				}
+				fin = (mode == MODE_PEN) ? TT.pflags : TT.btn;
+				CHECK(clicks == 0 && tips == 0 && fin == 0 && tap_due(&TT) == -1 && t.down == 0 && t.ink == 0,
+				      "FIFO stop (%s, %s, %s touch): mode frame + lift = no click, no pen tap, nothing held",
+				      mode_name(mode), ink ? "DRAW on" : "no DRAW", held ? "held" : "short");
+				if (mode == MODE_PEN && nr > 0)
+					CHECK(R[nr - 1].k != 'P' || (R[nr - 1].btn & IN) == 0, "pen ends out of range (%s)", ink ? "DRAW" : "hover");
+			}
+		}
+	}
+	fifo_ctl_hook = old;
+}
+
+static void r11_fifo_tests(void)
+{
+	struct fifo_rx rx;
+	struct touch t;
+	uint8_t b[512];
+	size_t n;
+
+	CHECK(fifo_ctl_cmd((int32_t)(FIFO_CTL_MAGIC | CTL_INK_ON)) == CTL_INK_ON && fifo_ctl_cmd((int32_t)(FIFO_CTL_MAGIC | CTL_INK_OFF)) == CTL_INK_OFF &&
+	      fifo_ctl_cmd((int32_t)(FIFO_CTL_MAGIC | CTL_CLICK)) == CTL_CLICK && fifo_ctl_cmd((int32_t)(FIFO_CTL_MAGIC | CTL_BARREL)) == CTL_BARREL &&
+	      fifo_ctl_cmd((int32_t)(FIFO_CTL_MAGIC | 0x37)) == 0x37 && fifo_ctl_cmd((int32_t)(FIFO_CTL_MAGIC | 0x3f)) == 0x3f,
+	      "control commands decoded: ink 0x10/0x11, click 0x20, barrel 0x21, ranges 0x30..0x3f");
+	CHECK(fifo_ctl_cmd((int32_t)(FIFO_CTL_MAGIC | MODE_PEN)) == 0 && fifo_ctl_cmd((int32_t)(FIFO_CTL_MAGIC | 0x40)) == 0 &&
+	      fifo_ctl_cmd((int32_t)(FIFO_CTL_MAGIC | 0x12)) == 0 && fifo_ctl_cmd((int32_t)(FIFO_CTL_MAGIC | 0x22)) == 0,
+	      "mode values and unknown low bytes stay mode records (unknown = Mousepad, as before)");
+	CHECK(fifo_ctl_range((int32_t)(FIFO_CTL_MAGIC | (0xC3 << 8) | 0x36)) == 0x6C3 && fifo_ctl_range((int32_t)(FIFO_CTL_MAGIC | (255 << 8) | 0x3f)) == 2047,
+	      "range value = (mm & 7) << 8 | ss (max 2047)");
+
+	/* ink is a per-frame level: on while frames carry it, off without */
+	fresh(&rx, &t);
+	n = ctl(b, CTL_INK_ON, 0); n += frame(b + n, 5, 100, 200);
+	fifo_feed(&rx, &t, b, n, 0, on_frame_ink); fifo_drained(&rx);
+	CHECK(nframes == 1 && last_down == 1 && last_ink == 1 && rx.bad == 0 && rx.cmds == 1 && rx.ctl == 0,
+	      "ink record + frame (96 bytes): one frame, finger down, ink on, no resync");
+	n = ctl(b, CTL_INK_ON, 0); n += frame(b + n, 5, 100, 200);
+	fifo_feed(&rx, &t, b, n, 10, on_frame_ink); fifo_drained(&rx);
+	CHECK(nframes == 2 && last_ink == 1, "repeat frame (keepalive): ink stays on");
+	n = frame(b, 5, 100, 200);
+	fifo_feed(&rx, &t, b, n, 20, on_frame_ink); fifo_drained(&rx);
+	CHECK(nframes == 3 && last_ink == 0 && last_down == 1, "a frame without the ink record: ink off");
+	n = ctl(b, CTL_INK_OFF, 0); n += frame(b + n, 5, 100, 200);
+	fifo_feed(&rx, &t, b, n, 30, on_frame_ink); fifo_drained(&rx);
+	CHECK(nframes == 4 && last_ink == 0, "explicit ink off: ink off");
+	n = ctl(b, CTL_INK_ON, 0); n += frame(b + n, -1, 100, 200);
+	fifo_feed(&rx, &t, b, n, 40, on_frame_ink); fifo_drained(&rx);
+	CHECK(nframes == 5 && last_down == 0 && last_ink == 1, "ink with no finger: frame carries ink, finger up (helper ANDs them)");
+	n = ctl(b, CTL_INK_OFF, 0); n += rec(b + n, EV_SYN, SYN_REPORT, 0);
+	fifo_feed(&rx, &t, b, n, 50, on_frame_ink); fifo_drained(&rx);
+	CHECK(nframes == 6 && last_ink == 0, "an ink change alone (no slot records) is a frame");
+	/* a hangup / reset clears ink */
+	fifo_hangup(&rx, &t);
+	CHECK(t.ink == 0 && t.frame_ink == 0, "writer gone: ink cleared");
+	/* ink record in a frame that is then cut: next frame without it = no ink */
+	fresh(&rx, &t);
+	n = ctl(b, CTL_INK_ON, 0);
+	fifo_feed(&rx, &t, b, n, 0, on_frame_ink);
+	fifo_reset(&rx, &t);
+	n = frame(b, 7, 10, 10);
+	fifo_feed(&rx, &t, b, n, 5, on_frame_ink); fifo_drained(&rx);
+	CHECK(last_ink == 0 && last_down == 1, "an ink record lost to a reset does not carry into the next frame");
+
+	/* click / barrel: in stream order, through the hook */
+	fresh(&rx, &t);
+	fifo_cmd_hook = on_cmd; cmd_n = 0;
+	n = frame(b, 5, 100, 200); n += ctl(b + n, CTL_CLICK, 0); n += frame(b + n, 5, 110, 200); n += ctl(b + n, CTL_BARREL, 0);
+	fifo_feed(&rx, &t, b, n, 0, on_frame_ink); fifo_drained(&rx);
+	CHECK(cmd_n == 2 && cmd_log[0] == CTL_CLICK && cmd_at_frames[0] == 1 && cmd_log[1] == CTL_BARREL && cmd_at_frames[1] == 2 &&
+	      rx.bad == 0 && rx.ctl == 0, "click and barrel reach the hook in stream order; not mode records");
+	fifo_cmd_hook = NULL;
+
+	/* ranges: area-relative coordinates map to 0..32767; a mode record and a hangup restore the default */
+	fresh(&rx, &t);
+	rx.def_xmax = DEFAULT_RANGE_X; rx.def_ymax = DEFAULT_RANGE_Y;
+	n = ctl(b, MODE_PEN, 10); n += ctl(b + n, CTL_RANGE_X | (1647 >> 8), 1647 & 255); n += ctl(b + n, CTL_RANGE_Y | (926 >> 8), 926 & 255);
+	fifo_feed(&rx, &t, b, n, 0, on_frame_ink);
+	CHECK(t.ax.max == 1647 && t.ay.max == 926 && rx.ctl == 1 && rx.cmds == 2, "mode + range X 1647 + range Y 926 (landscape 16:9 pen area)");
+	CHECK(scale(0, t.ax) == 0 && scale(1647, t.ax) == HID_MAX && scale(926, t.ay) == HID_MAX && scale(463, t.ay) == (463 * HID_MAX) / 926,
+	      "area corners map to 0 and 32767");
+	n = ctl(b, CTL_RANGE_X, 5);
+	fifo_feed(&rx, &t, b, n, 0, on_frame_ink);
+	CHECK(t.ax.max == 1647, "range below %d ignored", RANGE_MIN);
+	n = ctl(b, MODE_MOUSE, 10);
+	fifo_feed(&rx, &t, b, n, 0, on_frame_ink);
+	CHECK(t.ax.max == DEFAULT_RANGE_X && t.ay.max == DEFAULT_RANGE_Y, "a mode record restores the default range");
+	n = ctl(b, CTL_RANGE_X, 200);
+	fifo_feed(&rx, &t, b, n, 0, on_frame_ink);
+	fifo_hangup(&rx, &t);
+	CHECK(t.ax.max == DEFAULT_RANGE_X, "writer gone: default range again");
+	{
+		struct input_event e;
+		rec(b, EV_MSC, MSC_RAW, (int32_t)(FIFO_CTL_MAGIC | CTL_INK_ON));
+		CHECK(fifo_decode(b, &e) == 0, "ink record is on the FIFO whitelist");
+		rec(b, EV_MSC, MSC_RAW, (int32_t)(0x4B550000u | CTL_INK_ON));
+		CHECK(fifo_decode(b, &e) != 0, "wrong magic still rejected");
+	}
+}
+
+/* DRAW / Left in the mouse modes */
+static void r11_mouse_tests(void)
+{
+	int k, x, y, bad;
+	unsigned seed = 777;
+	int64_t t;
+
+	/* Mousepad: ink at landing = button down at once, moves drag, lift = up */
+	reset_tap(1, 100);
+	tfi(1, 100, 100, 1, 0);
+	CHECK(TT.btn == 1 && TT.state == TAP_INK && R[nr - 1].k == 'B' && R[nr - 1].btn == 1, "Mousepad: contact with DRAW: button down at once");
+	tfi(1, 130, 100, 1, 20); tfi(1, 160, 100, 1, 40);
+	CHECK(count_k('M') >= 1 && TT.btn == 1, "ink: moves with the button held (drawing)");
+	tfi(0, 160, 100, 1, 60);
+	CHECK(TT.btn == 0 && R[nr - 1].k == 'B' && R[nr - 1].btn == 0 && TT.clicks == 0 && tap_due(&TT) == -1, "lift: button up; never a click");
+	/* DRAW pressed / released mid-contact */
+	nr = 0;
+	tfi(1, 100, 100, 0, 1000); tfi(1, 130, 100, 0, 1030);
+	CHECK(TT.btn == 0 && count_k('M') >= 1, "slide without DRAW: moves, no button");
+	tfi(1, 140, 100, 1, 1060);
+	CHECK(TT.btn == 1 && TT.state == TAP_INK, "DRAW pressed mid-slide: button down");
+	tfi(1, 150, 100, 0, 1090);
+	CHECK(TT.btn == 0 && TT.state == TAP_MOVE, "DRAW released mid-slide: button up, still moving");
+	tfi(0, 150, 100, 0, 1120);
+	CHECK(TT.btn == 0 && TT.clicks == 0, "lift: no click");
+	/* DRAW pressed while still a tap candidate: held motion is flushed first */
+	nr = 0;
+	tfi(1, 100, 100, 0, 2000); tfi(1, 105, 100, 0, 2010);
+	tfi(1, 106, 100, 1, 2020);
+	CHECK(TT.btn == 1 && R[nr - 1].k == 'B' && R[nr - 1].btn == 1 && count_k('M') >= 1, "tap candidate + DRAW: held motion goes out, then the button");
+	tfi(0, 106, 100, 1, 2040);
+	CHECK(TT.btn == 0 && TT.clicks == 0, "and no click on lift");
+	/* DRAW during a pending tap click: the click is released first */
+	nr = 0;
+	tfi(1, 100, 100, 0, 3000); tfi(0, 100, 100, 0, 3040);
+	CHECK(TT.up_pending == 1, "tap: click hold pending");
+	tfi(1, 100, 100, 1, 3060);
+	CHECK(TT.up_pending == 0 && TT.btn == 1, "DRAW contact during the click hold: click released, new press");
+	{
+		int i, edges = 0, cur = 0;
+		for (i = 0; i < nr; i++) if (R[i].k == 'B' && R[i].btn != cur) { cur = R[i].btn; edges++; }
+		CHECK(edges == 3 && cur == 1, "edges: down, up, down (no merged press)");
+	}
+	tfi(0, 100, 100, 1, 3080);
+	/* abort while inking */
+	tfi(1, 100, 100, 1, 4000);
+	tabort(100, 100, 4010, "FIFO writer gone");
+	CHECK(TT.btn == 0 && TT.ink == 0 && TT.state == TAP_IDLE && R[nr - 1].btn == 0, "abort while inking: button released, ink cleared");
+
+	/* Left (CTL_CLICK): a click at the pointer, released after 50 ms */
+	reset_tap(1, 100);
+	CHECK(tap_cmd(&TT, &REC, CTL_CLICK, 5000) == 1 && TT.btn == 1 && tap_due(&TT) == 5050, "Left: button down, release due +50 ms");
+	CHECK(tap_cmd(&TT, &REC, CTL_CLICK, 5010) == 0, "Left again during the hold: ignored");
+	tap_tick(&TT, &REC, 5050);
+	CHECK(TT.btn == 0 && R[nr - 1].btn == 0, "Left: released");
+	CHECK(tap_cmd(&TT, &REC, CTL_BARREL, 5100) == 0, "Right (barrel) in mouse modes: ignored");
+	tfi(1, 100, 100, 1, 5200);
+	CHECK(tap_cmd(&TT, &REC, CTL_CLICK, 5210) == 0, "Left while inking: ignored");
+	tfi(0, 100, 100, 1, 5220);
+	/* Left while a finger slides on the pad */
+	nr = 0;
+	tfi(1, 100, 100, 0, 6000); tfi(1, 103, 100, 0, 6010);
+	CHECK(tap_cmd(&TT, &REC, CTL_CLICK, 6020) == 1 && TT.state == TAP_MOVE, "Left during a pad contact: click; that contact is no tap any more");
+	tap_tick(&TT, &REC, 6070);
+	tfi(0, 103, 100, 0, 6080);
+	CHECK(TT.btn == 0 && TT.clicks == 0, "lift: no extra tap click");
+	/* Tablet (absolute): Left clicks at the last position */
+	reset_tap(0, 200);
+	tfi(1, 400, 500, 0, 0); tfi(1, 430, 500, 0, 300); tfi(0, 430, 500, 0, 320);
+	nr = 0;
+	CHECK(tap_cmd(&TT, &REC, CTL_CLICK, 400) == 1 && R[0].k == 'A' && R[0].btn == 1 && R[0].x == SX(430), "Tablet: Left clicks at the last position");
+	tap_tick(&TT, &REC, 450);
+	CHECK(TT.btn == 0, "and releases");
+
+	/* fuzz: mouse modes never keep the button down without a finger/hold */
+	bad = 0; x = 600; y = 800; t = 0;
+	for (int rel = 0; rel <= 1; rel++) {
+		int down = 0, ink = 0;
+		reset_tap(rel, 150);
+		for (k = 0; k < 30000; k++) {
+			unsigned r;
+			seed = seed * 1103515245u + 12345u;
+			r = (seed >> 16) % 100;
+			t += 7;
+			if (nr > 400) nr = 0;
+			if (r < 45) { x = (x + (int)(seed % 21) - 10 + 1236) % 1236; y = (y + (int)(seed % 17) - 8 + 1648) % 1648; tfi(down = 1, x, y, ink, t); }
+			else if (r < 60) tfi(down = 0, x, y, ink, t);
+			else if (r < 70) { ink = !ink; tfi(down, x, y, ink, t); }
+			else if (r < 75) tap_cmd(&TT, &REC, CTL_CLICK, t);
+			else if (r < 80) { tabort(x, y, t, "fuzz abort"); down = 0; }
+			else tap_tick(&TT, &REC, t);
+			if (TT.btn && !TT.fdown && !TT.up_pending) bad++;
+			if (TT.state == TAP_INK && !(TT.fdown && TT.ink)) bad++;
+		}
+		tabort(x, y, t, "fuzz end");
+		tap_tick(&TT, &REC, t + 100);
+		if (TT.btn) bad++;
+	}
+	CHECK(bad == 0, "fuzz (2 x 30000 steps, Tablet and Mousepad, ink, Left): button only held with a finger or a click hold (%d bad)", bad);
 }
 
 /* Pen on the ep1 side: real AIO, slow host */
@@ -1190,13 +1575,15 @@ static void pen_queue_tests(void)
 	      "pen report submitted with 8 bytes (report ID 3)");
 
 	/* slow host: the report stays in flight while a tap and a stroke happen */
-	tap_frame(&A.tap, &run_out, 1, 100, 100, SX(100), SY(100), 0, NULL);
-	tap_frame(&A.tap, &run_out, 0, 100, 100, SX(100), SY(100), 40, NULL);
-	tap_frame(&A.tap, &run_out, 1, 300, 300, SX(300), SY(300), 100, NULL);
+	/* round 11: a pen tap (hover, tip on lift, release by the timer) and an ink stroke */
+	tap_frame_ink(&A.tap, &run_out, 1, 100, 100, SX(100), SY(100), 0, 0, NULL);
+	tap_frame_ink(&A.tap, &run_out, 0, 100, 100, SX(100), SY(100), 0, 40, NULL);
+	tap_tick(&A.tap, &run_out, 90);
+	tap_frame_ink(&A.tap, &run_out, 1, 300, 300, SX(300), SY(300), 1, 100, NULL);
 	for (i = 1; i <= 10; i++)
-		tap_frame(&A.tap, &run_out, 1, 300 + 5 * i, 300, SX(300 + 5 * i), SY(300), 100 + 12 * i, NULL);
-	tap_frame(&A.tap, &run_out, 0, 360, 300, SX(360), SY(300), 300, NULL);
-	CHECK(A.eq.n == 9, "tap (4 edges) + stroke (2 edges, last move, 2 edges) queued in order (%d)", A.eq.n);
+		tap_frame_ink(&A.tap, &run_out, 1, 300 + 5 * i, 300, SX(300 + 5 * i), SY(300), 1, 100 + 12 * i, NULL);
+	tap_frame_ink(&A.tap, &run_out, 0, 360, 300, SX(360), SY(300), 1, 300, NULL);
+	CHECK(A.eq.n == 9, "tap (4 edges) + ink stroke (2 edges, last move, 2 edges) queued in order (%d)", A.eq.n);
 	sent_n = 0;
 	drain_host(fd);
 	ok = 1; cur = 0; edges = 0;
@@ -1257,8 +1644,8 @@ static void pen_queue_tests(void)
 	A.inflight = 1; memcpy(A.inflight_buf, A.pen_report, REPORT_MAX);   /* stuck */
 	A.host_btn[REPORT_ID_PEN] = PEN_TIP | PEN_INRANGE;
 	for (i = 0; i < 12; i++) {
-		tap_frame(&A.tap, &run_out, 1, 600 + i, 600, SX(600 + i), SY(600), 1000 + 30 * i, NULL);
-		tap_frame(&A.tap, &run_out, 0, 600 + i, 600, SX(600 + i), SY(600), 1010 + 30 * i, NULL);
+		tap_frame_ink(&A.tap, &run_out, 1, 600 + i, 600, SX(600 + i), SY(600), 1, 1000 + 30 * i, NULL);
+		tap_frame_ink(&A.tap, &run_out, 0, 600 + i, 600, SX(600 + i), SY(600), 1, 1010 + 30 * i, NULL);
 	}
 	CHECK(A.eq.overflows >= 1 && A.eq.n <= EQ_MAX, "pen overflow: queue bounded (%d queued, %u overflows)", A.eq.n, A.eq.overflows);
 	A.inflight = 0;
@@ -1279,7 +1666,7 @@ static void pen_queue_tests(void)
 
 	/* mode change Pen -> Mousepad with the tip down, through run_set_mode */
 	fifo_gain = 0; A.mouse_gain = 100;
-	tap_frame(&A.tap, &run_out, 1, 800, 800, SX(800), SY(800), 5000, NULL);
+	tap_frame_ink(&A.tap, &run_out, 1, 800, 800, SX(800), SY(800), 1, 5000, NULL);
 	run_set_mode(MODE_MOUSE);
 	sent_n = 0; drain_host(fd);
 	CHECK(A.mode == MODE_MOUSE && A.host_btn[REPORT_ID_PEN] == 0 && A.tap.pflags == 0 && !A.tap.pen,
@@ -1704,6 +2091,9 @@ int main(int argc, char **argv)
 	rel_tests();
 	tap_fifo_tests();
 	pen_tests();
+	r11_fifo_tests();
+	r11_stop_e2e_tests();
+	r11_mouse_tests();
 	queue_tests();
 	pen_queue_tests();
 	gone_fake_tests();

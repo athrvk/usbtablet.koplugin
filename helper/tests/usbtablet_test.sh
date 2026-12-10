@@ -2,7 +2,7 @@
 # usbtablet_test.sh - PC test of usbtablet.koplugin against a real FIFO.
 # Runs in WSL (needs luajit, perl, and a native kusbtab build).
 # Usage: tests/usbtablet_test.sh <kusbtab-native> <plugin dir>
-#   e.g. tests/usbtablet_test.sh ./build/kusbtab-native ..
+#   e.g. tests/usbtablet_test.sh ~/utplug/kusbtab-native ./usbtablet.koplugin
 # The reader is `kusbtab --selftest --touch-src` (no USB); its printed
 # coordinates are checked here, the plugin-side state by usbtablet_test.lua.
 BIN=$1; PLUG=$(cd "$2" && pwd); HERE=$(cd "$(dirname "$0")" && pwd)
@@ -17,6 +17,7 @@ echo "ran \$1 pid=\$\$ sid=\$(cut -d' ' -f6 /proc/\$\$/stat)" >> "$W/restore.mar
 EOF
 lua() { luajit "$HERE/usbtablet_test.lua" "$PLUG" "$W" "$@"; }
 r() { printf 'raw(%5d,%5d)' "$1" "$2"; }   # kusbtab's selftest format
+rx() { r "$@" | sed 's/[()]/\\&/g'; }      # the same, as an extended regex
 
 echo "=== syntax"
 for f in "$PLUG/main.lua" "$PLUG/_meta.lua" "$HERE/usbtablet_test.lua"; do
@@ -42,21 +43,26 @@ seq_ok() {  # lines appear in this order
 	done
 }
 chk "seq_ok 'DOWN $(r 100 300)' 'DOWN $(r 110 310)' 'DOWN $(r 120 320)' 'up   $(r 120 320)'" "stroke: down, 2 moves, up in order"
-chk "! grep -q 'raw(  9[01]0,' $o" "two fingers: slot 1 never reaches kusbtab"
-chk "seq_ok 'DOWN $(r 300 500)' 'DOWN $(r 305 505)' 'up   $(r 305 505)'" "two fingers: slot 0 stroke intact"
+chk "! grep -qE 'raw\(  9[01][05],' $o" "two pad fingers: the second never reaches kusbtab (either landing order)"
+chk "seq_ok 'DOWN $(r 300 500)' 'DOWN $(r 305 505)' 'up   $(r 305 505)'" "two fingers: the first finger's stroke intact"
+chk "seq_ok 'DOWN $(r 340 540)' 'DOWN $(r 345 545)' 'up   $(r 345 545)'" "slot 1 landing first: its stroke is the one sent"
 chk "seq_ok 'DOWN $(r 320 520)' 'DOWN $(r 330 520)' 'up   $(r 330 520)'" "frame without ABS_MT_SLOT: applied to slot 0"
 chk "[ \$(grep -c 'DOWN $(r 400 600)' $o) -ge 16 ]" "keepalive: finger held 1.5 s: $(grep -c "DOWN $(r 400 600)" "$o") frames"
-chk "! grep -q 'silence watchdog' $o" "no pen-up by the 500 ms watchdog anywhere"
+chk "! grep -q 'silence watchdog' $o" "no lift by the 500 ms watchdog anywhere"
 chk "seq_ok 'DOWN $(r 450 650)' 'up   $(r 450 650)' 'DOWN $(r 460 660)'" "id replaced in one frame: up, then new down"
-chk "seq_ok 'DOWN $(r 470 670)' 'up   $(r 470 670)' 'DOWN $(r 480 680)' && ! grep -q 'raw(  999,' $o" "SYN_DROPPED: pen up, dropped values ignored, new stroke"
-chk "! grep -q 'raw(  700,' $o" "contact starting in the EXIT strip: never forwarded"
-chk "seq_ok 'DOWN $(r 720 900)' 'DOWN $(r 720 40)' 'up   $(r 720 40)'" "outside start, lift in the strip: forwarded"
-chk "seq_ok 'DOWN $(r 740 1000)' 'up   $(r 740 1000)'" "EXIT by a 2nd finger while drawing: pen-up sent before close"
-chk "! grep -q 'raw(  6[01]0,' $o" "EXIT strip taps (600,50)/(610,60): never forwarded"
-chk "seq_ok 'DOWN $(r 800 1000)' 'up   $(r 800 1000)'" "suspend with finger down: pen-up sent"
+chk "seq_ok 'DOWN $(r 470 670)' 'up   $(r 470 670)' 'DOWN $(r 480 680)' && ! grep -q 'raw(  999,' $o" "SYN_DROPPED: lift, dropped values ignored, new stroke"
+chk "seq_ok 'DOWN $(r 500 500)' 'DOWN $(r 520 500) -> hid' && grep -qE 'DOWN $(rx 520 500) -> hid\([ 0-9,]+\) report [0-9a-f ]+ ink' $o" "DRAW held: the pad stroke's frames carry ink"
+chk "grep -qE 'DOWN $(rx 520 500) -> hid\([ 0-9,]+\) report [0-9a-f ]+\$' $o && seq_ok 'DOWN $(r 540 500)' 'up   $(r 540 500)'" "DRAW released mid-stroke: frames without ink at once"
+chk "grep -qE 'DOWN $(rx 610 600) -> .* ink' $o && grep -qE 'DOWN $(rx 620 600) -> hid\([ 0-9,]+\) report [0-9a-f ]+\$' $o && grep -qE 'DOWN $(rx 630 600) -> .* ink' $o" "DRAW locked: ink; locked + DRAW held: no ink; let go: ink again"
+chk "grep -qE 'up   raw\([ 0-9,]+\) .*report [0-9a-f ]+\$' $o && ! grep -qE '^fifo  up .* ink' $o" "a lift never carries ink"
+chk "[ \$(grep -c '^command click' $o) -eq 1 ]" "Left: exactly one click command (lifted outside or Right: none)"
+chk "! grep -q 'raw(  700,  800)' $o && ! grep -qE 'raw\( *[0-9]+, *(139[89]|1[4-9][0-9][0-9])\)' $o" "contacts that start on a button are never forwarded; nothing below the pad (y > 1397)"
+chk "seq_ok 'DOWN $(r 720 900)' 'DOWN $(r 1118 1397)' 'up   $(r 1118 1397)'" "pad stroke ending on EXIT: forwarded, clamped to the pad's edge"
+chk "seq_ok 'DOWN $(r 740 1000)' 'up   $(r 740 1000)'" "EXIT twice by a 2nd finger while drawing: lift sent before close"
+chk "seq_ok 'DOWN $(r 800 1000)' 'up   $(r 800 1000)'" "suspend with finger down: lift sent"
 chk "seq_ok 'DOWN $(r 1000 1200)' 'up   $(r 1000 1200)'" "inhibited at start: stroke forwarded after uninhibit"
-chk "grep -q 'DOWN $(r 1235 1647) -> hid(32767,32767) report 01 01 ff 7f ff 7f' $o" "panel max -> hid 32767 (report bytes)"
-chk "grep -q 'up   $(r 1230 1640)' $o" "stop with finger down: pen-up"
+chk "grep -q 'DOWN $(r 1235 1397) -> hid(32767,32767) report 01 01 ff 7f ff 7f' $o" "pad corner (1235,1397) -> hid 32767 (range records: area 1236 x 1398)"
+chk "grep -q 'up   $(r 1230 1390)' $o" "stop with finger down: lift"
 chk "seq_ok 'DOWN $(r 530 730)' 'up   $(r 530 730)'" "first contact without X/Y: sent at the seeded (530,730)"
 chk "! grep -q 'writer gone' $o" "every stop lifted the pen itself (no 'writer gone' pen-ups)"
 chk "grep -q 'SELFTEST FIFO done (0 resyncs, 0 bytes discarded, dropped 0 partial records' $W/err" "kusbtab: 0 resyncs, 0 garbage, 0 partial records: $(grep -o 'SELFTEST FIFO done.*' "$W/err")"
@@ -64,43 +70,46 @@ chk "[ \$(grep -c '^ran koplugin' $W/restore.marker) -ge 8 ]" "restore.sh starte
 sed 's/^/    marker: /' "$W/restore.marker" | head -3
 chk "awk '{ split(\$3, a, \"=\"); split(\$4, b, \"=\"); if (a[2] != b[2]) bad = 1 } END { exit bad }' $W/restore.marker" "restore.sh runs in its own session (setsid)"
 
-echo "=== round 8: Start: Mousepad / Start: Tablet (reader: $BIN --selftest --touch-src --tap-click)"
-"$BIN" --selftest --touch-src "$F" --tap-click --seconds 15 > "$W/mout" 2> "$W/merr" &
+echo "=== modes: Mouse & draw / Absolute mouse / Pen tablet (reader: $BIN --selftest --touch-src --tap-click)"
+"$BIN" --selftest --touch-src "$F" --tap-click --seconds 20 > "$W/mout" 2> "$W/merr" &
 kp=$!
 waitfifo
 lua modes; rc=$?
 kill -TERM $kp 2>/dev/null; wait $kp
 chk '[ $rc -eq 0 ]' "lua modes scenario passed"
 m=$W/mout
-grep -vE '^(touch DOWN|mmove)' "$m" | sed 's/^/    /'
+grep -vE '^(touch DOWN|mmove|pmove)' "$m" | sed 's/^/    /'
 awk '/^mode tablet/ { exit } { print }' "$m" > "$W/m_mouse"
 awk '/^mode tablet/ { t = 1; next } t && /^mode / { exit } t' "$m" > "$W/m_tab"
-chk "grep -q '^mode mousepad' $W/m_mouse && grep -q '^mode tablet' $m" "kusbtab received both mode records"
-chk "[ \$(grep -c '^mbutton DOWN' $W/m_mouse) -eq 1 ] && [ \$(grep -c '^mbutton up' $W/m_mouse) -eq 1 ] && ! grep -q '^button' $W/m_mouse" "mousepad: the tap is one relative click; no absolute button"
-chk "[ -z \"\$(awk '/^mbutton/ { exit } /^mmove/ { print }' $W/m_mouse)\" ] && grep -q '^mmove (+' $W/m_mouse" "mousepad: the tap did not move the pointer; the slide moved it right"
-chk "grep -q '^button DOWN hid(23878,17905) report 01 01 .*tap: click' $W/m_tab && grep -q '^button up   hid(23878,17905)' $W/m_tab && ! grep -q '^mbutton' $W/m_tab" "tablet: the tap is an absolute click at (900,900)"
 awk '/^mode pen/ { t = 1; next } t && /^mode / { exit } t' "$m" > "$W/m_pen"
-chk "grep -q '^mode pen' $m && [ -s $W/m_pen ]" "round 10: kusbtab received the Pen mode record"
+chk "grep -q '^mode mousepad' $W/m_mouse && grep -q '^mode tablet' $m && grep -q '^mode pen' $m" "kusbtab received the three mode records"
+# Mouse & draw: tap = click; slide moves; DRAW held = button down for the stroke; Left = click
+chk "[ \$(grep -c '^mbutton DOWN' $W/m_mouse) -eq 3 ] && [ \$(grep -c '^mbutton up' $W/m_mouse) -eq 3 ] && ! grep -q '^button' $W/m_mouse" "mouse & draw: 3 relative presses (tap, DRAW stroke, Left); no absolute button"
+chk "[ -z \"\$(awk '/^mbutton/ { exit } /^mmove/ { print }' $W/m_mouse)\" ] && grep -q '^mmove (+' $W/m_mouse" "mouse & draw: the tap did not move the pointer; the slide moved it right"
+chk "grep -q '^mbutton DOWN.*ink: button down' $W/m_mouse && awk '/ink: button down/ { d = 1; next } d && /^mmove/ { m = 1 } d && /^mbutton up/ { exit !m } END { }' $W/m_mouse" "mouse & draw: DRAW held: button down, moves while held, then up"
+chk "grep -q '^mbutton DOWN.*Left button: click' $W/m_mouse" "mouse & draw: Left = a click"
+X1=$(( 748 * 32767 / 1647 )); Y1=$(( 500 * 32767 / 926 ))
+chk "grep -q \"^button DOWN hid(\$(printf '%5d,%5d' $X1 $Y1)) report 01 01 .*tap: click\" $W/m_tab && ! grep -q '^mbutton' $W/m_tab" "absolute mouse (sideways, 16:9 area): the tap clicks at screen (748,500) = hid($X1,$Y1)"
+chk "grep -q 'raw(  748,  500)' $W/m_tab" "absolute mouse: area coordinates (rotation applied by the plugin)"
 chk "! grep -qE '^(button|mbutton|mmove)' $W/m_pen" "pen: no mouse reports at all in Pen mode"
-chk "[ \$(grep -c '^pen TIP' $W/m_pen) -eq 3 ] && [ \$(grep -c '^pen OUT' $W/m_pen) -eq 3 ] && [ \$(grep -c '^pen HOVER' $W/m_pen) -eq 6 ]" "pen: 3 contacts (stroke, tap, stop while down) = 3 tips, 6 hovers, 3 outs"
-chk "grep -q '^pmove' $W/m_pen" "pen: the stroke moved with the tip down"
-# legal order, tip-up and out-of-range at the last tip-down position
-pen_order() {
-	awk '/^pen |^pmove/ {
-		match($0, /hid\([^)]*\)/); p = substr($0, RSTART, RLENGTH)
-		if ($1 == "pmove") { if (st != "TIP") bad = 1; pos = p; next }
-		s = $2
-		if (st == "" || st == "OUT") { if (s != "HOVER") bad = 1 }
-		else if (st == "HOVER") { if (s == "TIP" && p != pos) bad = 1; if (s == "OUT" && p != pos) bad = 1 }
-		else if (st == "TIP") { if (s != "HOVER" || p != pos) bad = 1 }
-		st = s; pos = p
-	} END { exit (bad || st != "OUT") }' "$1"
-}
-chk "pen_order $W/m_pen" "pen: in range -> tip -> moves -> tip up -> out, positions kept; ends out of range"
-chk "grep -qE '^pen TIP .*report 03 05 .. .. .. .. 00 02' $W/m_pen && grep -qE '^pen OUT .*report 03 00 .. .. .. .. 00 00' $W/m_pen" "pen: report bytes (ID 3, tip+in-range, pressure 512 only with the tip)"
-chk "grep -q '^pen TIP   hid(10612, 9947)' $W/m_pen" "pen: the stroke starts at raw (400,500) = hid(10612,9947)"
-chk "grep -q 'SELFTEST FIFO done (0 resyncs, 0 bytes discarded, dropped 0 partial records' $W/merr" "mode frames are not garbage: $(grep -o 'SELFTEST FIFO done.*' "$W/merr")"
+# pen: hover slide (no tip), tap = tip, DRAW stroke = tip + moves, Right = barrel click, stop = out
+chk "awk '/^pen /{ print \$2 }' $W/m_pen | tr '\\n' ' ' | grep -q '^HOVER OUT HOVER TIP HOVER OUT HOVER TIP HOVER OUT HOVER BAR BTIP BAR HOVER OUT HOVER OUT \$'" "pen: slide hovers, tap clicks, DRAW draws, Right = barrel click, stop = out: $(awk '/^pen /{ print $2 }' $W/m_pen | tr '\n' ' ')"
+PX=$(( 700 * 32767 / 1647 )); PY=$(( 400 * 32767 / 926 ))
+chk "grep -q \"^pen TIP   hid(\$(printf '%5d,%5d' $PX $PY)).*pen tap\" $W/m_pen" "pen: the tap's tip at screen (700,400) = hid($PX,$PY)"
+chk "awk '/^pen HOVER/ { h = 1 } /^pen OUT/ { h = 0 } /^pmove/ && h { n++ } END { exit !(n >= 5) }' $W/m_pen" "pen: the hover slide moved the pen with the tip up"
+chk "awk '/^pen TIP .*ink/ { t = 1 } t && /^pmove/ { n++ } /^pen HOVER .*tip up/ && t { exit !(n >= 5) }' $W/m_pen" "pen: the DRAW stroke moved with the tip down"
+chk "grep -qE '^pen TIP .*report 03 05 .. .. .. .. 00 02' $W/m_pen && grep -qE '^pen BTIP .*report 03 07 .. .. .. .. 00 02' $W/m_pen && grep -qE '^pen OUT .*report 03 00 .. .. .. .. 00 00' $W/m_pen" "pen: report bytes (tip+in-range 05, barrel+tip 07, pressure 512 only with the tip)"
+chk "grep -q 'SELFTEST FIFO done (0 resyncs, 0 bytes discarded, dropped 0 partial records' $W/merr" "control and command frames are not garbage: $(grep -o 'SELFTEST FIFO done.*' "$W/merr")"
 grep -E "runtime error|Sanitizer" "$W/merr" && X=$((X+1))
+
+echo "=== ui: layouts, hit-tests, rotation, plug phase, menu (reader: --tap-click)"
+"$BIN" --selftest --touch-src "$F" --tap-click --seconds 60 > "$W/uout" 2> "$W/uerr" &
+kp=$!
+waitfifo
+LAYOUT_JSON=${LAYOUT_JSON:-} lua ui; rc=$?
+kill -TERM $kp 2>/dev/null; wait $kp
+chk '[ $rc -eq 0 ]' "lua ui scenario passed"
+rm -rf "$W/sys"
 
 echo "=== helper gone mid-stroke (kusbtab ends after 3 s)"
 rm -f "$W/restore.marker"
@@ -194,6 +203,8 @@ EOF
 #!/bin/sh
 # usbtablet-charge-v2 (fake restore.sh for the one-tap tests)
 T=$(cd "$(dirname "$0")" && pwd)
+# feeding the dead-man (the plugin does it once the UDC reads configured): no restore
+[ "$1" = "--feed-deadman" ] && { echo "feed $2" >> "$T/calls.log"; exit 0; }
 echo "restore $1" >> "$T/calls.log"
 p=$(cat "$T/kusbtab.pid" 2>/dev/null)
 [ -n "$p" ] && kill -TERM "$p" 2>/dev/null
@@ -249,6 +260,10 @@ otlua running; chk '[ $? -eq 0 ]' "onetap running: lua passed"
 chk '[ ! -e $W/calls.log ]' "onetap running: no setup stage, no restore before stop"
 kill $rp 2>/dev/null; wait $rp 2>/dev/null
 
+for c in plug plugcancel plugcfg; do
+	ot_prepare; otlua $c; chk '[ $? -eq 0 ]' "onetap $c: lua passed"
+	chk '[ "$(stages)" = "$ALL" ] && [ "$(grep -c "^restore" $W/calls.log)" -eq 1 ]' "onetap $c: all stages, then one restore at the end"
+done
 ot_prepare; mkfifo -m 600 "$F"; otlua dirty; chk '[ $? -eq 0 ]' "onetap dirty: lua passed"
 chk "[ \"\$(head -n 1 $W/calls.log)\" = 'restore koplugin-setup' ] && [ \"\$(stages)\" = \"$ALL\" ]" "onetap dirty (stale FIFO): restore.sh first, then all stages"
 pkill -f "[k]usbtab --selftest --touch-src $W/" 2>/dev/null
