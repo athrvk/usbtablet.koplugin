@@ -23,9 +23,9 @@ A [KOReader](https://github.com/koreader/koreader) plugin and a small helper tha
 | KOReader | v2026.07.1 (kindlehf) |
 | Host | Windows 11 |
 
-Verified on hardware: USB detection, cursor control from real touches in tablet mode, and automatic restore on unplug and on the power button.
+Verified on hardware: USB detection, cursor control from real touches in Mousepad and Tablet modes, tap to click in Mousepad mode, the charge limit pausing at 80% over USB, a session lasting past 10 minutes, and automatic restore on unplug and on the power button.
 
-**Not yet verified on hardware:** Mousepad mode, tap-to-click and the charge limit (tested on a PC only). macOS and Linux hosts are untested.
+**Not yet verified on hardware:** charging resuming at 40%, and tap to click in Tablet mode (both tested on a PC only). macOS and Linux hosts are untested.
 
 Other Kindle models will probably need changes: the scripts expect the `mtu3` USB controller, a stock `usb_f_fs.ko` module, the stock `g_mass_storage` gadget and a 1236x1648 touch panel.
 
