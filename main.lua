@@ -5,7 +5,8 @@ Round 11 (new screens): the menu entry (Tools tab) opens a start screen with
 the modes "Mouse & draw" (relative mouse + DRAW button), "Pen tablet"
 (Windows pen, held sideways) and, under More, "Absolute mouse"; plus
 Settings (mouse speed, DRAW button side, screen orientation for Mouse &
-draw, monitor shape for the pen and the absolute mouse, charge limit).
+draw, monitor shape for the pen and the absolute mouse; a read-only line
+with the Smart charge limit plugin's state).
 
 While a session runs, KOReader's touch handler (Input.handleTouchEv) is
 wrapped and the original is NEVER called: every touch is hit-tested here
@@ -48,10 +49,21 @@ background, and finally shows "Plug in the cable now". Any failure, Cancel,
 suspend, close or exit runs restore.sh (after the running stage has ended).
 Nothing here runs at boot.
 
-Round 9, while a session runs: USB-only charge limit (on a USB charger,
-charging is paused at 80 % and switched back on at 40 %; every way out
-switches it back on) and dead-man feeding (re-arms the 600 s dead-man every
-4 minutes once the host has configured the gadget).
+While a session runs, a 60 s session check feeds the dead-man (re-arms the
+600 s dead-man every 4 minutes once the host has configured the gadget) and
+ends the session when the helper is gone (no FIFO).
+
+v0.5.0: the charge limit is no longer here. It is the separate Smart charge
+limit plugin (smartchargelimit.koplugin, off by default), which checks about
+every 60 s while KOReader is awake, sessions included. This plugin only asks
+it for one check at session start (PluginShare.smartcharge.check, looked up
+at use time; never hold()). With one-tap start the cable is still out then,
+so that check rarely changes anything; Smart charge limit's own Charging
+event and 60 s timer make the real decision once the cable is in.
+For one release it still cleans up after older
+versions: a pause marker left by v0.4.0 or older (settings dir or /tmp) means
+"charging was paused by us": 1 is written and the markers removed, at plugin
+start and in stop(); restore.sh does the same for the /tmp marker.
 --]]--
 
 local Device = require("device")
@@ -153,18 +165,15 @@ local CFG = {
     exit_confirm_s = 3,     -- EXIT: the second tap must come within this
     draw_tap_ms = 300,      -- a shorter touch of DRAW (no pad finger) locks/unlocks it
     bar_px = 250,           -- the button bar at the bottom (at least)
-    -- charge limit (round 9) and dead-man feeding
+    -- session check (dead-man feeding, helper gone) and old charge markers
     sys = "",               -- prefix for /sys paths (PC tests only)
     proc = "/proc",
     pidfile = "/tmp/kusbtab.pid",
     restore_lock = "/tmp/kusbtab.restore.lock",
-    deadman_pidfile = "/tmp/kusbtab.deadman.pid",
-    -- pause marker for restore.sh (it writes 1 only if this exists)
+    -- pause marker of v0.4.0 and older (restore.sh writes 1 only if it exists)
     charge_marker_tmp = "/tmp/kusbtab.charge_paused",
-    restore_marker = "usbtablet-charge-v2",   -- restore.sh must contain this
-    charge_stop = 80,       -- pause charging at >= this % (USB charger only)
-    charge_resume = 40,     -- switch it back on at <= this %
-    charge_check_s = 60,    -- check every minute (and once at start)
+    restore_marker = "usbtablet-charge-v2",   -- restore.sh must contain this (has --feed-deadman)
+    session_check_s = 60,   -- session check: every minute (and once at start)
     feed_every_s = 240,     -- re-arm the 600 s dead-man at most this often
     deadman_s = 600,
     feed_cmd = "if command -v setsid >/dev/null 2>&1; then setsid sh %s --feed-deadman %d; else sh %s --feed-deadman %d; fi </dev/null >/dev/null 2>&1 &",
@@ -192,9 +201,9 @@ do
     end
     CFG.helper_dir = (dir or ".") .. "/helper"
 end
--- Crash marker: exists while this plugin has charging paused. In KOReader's
--- settings dir (survives a KOReader crash and a reboot), so the next start
--- switches charging back on (only if this marker says it was us).
+-- Crash marker of v0.4.0 and older: existed while that version had charging
+-- paused. In KOReader's settings dir (survives a crash and a reboot); this
+-- version never writes it, only switches charging back on if it is found.
 do
     local ok, DataStorage = pcall(require, "datastorage")
     CFG.charge_marker = (ok and DataStorage and DataStorage.getSettingsDir
@@ -402,28 +411,17 @@ local function penUp(sec, usec)
     end
 end
 
--- ------------------------------------------------- charge limit (USB) ---
--- While a session runs on a USB charger (bd71827_ac/online exactly 1, no Qi
--- supply online): charging is paused (bd71827_bat/charging = 0) at
--- >= charge_stop % and switched back on only at <= charge_resume %.
--- A 0 that something else (Amazon's battstressd) flips back to 1 is written
--- again. Checked once at start and every charge_check_s.
--- The driver (bd71827-power.c) shows "charging" as (DCIN detect && CHG_EN):
--- it reads 0 with no charger, so a 0 alone never means "paused". This plugin
--- only ever writes 1 over a pause it made itself (S.chg_paused or its
--- markers): the driver's thermal cooling device also clears CHG_EN.
--- Two markers are written BEFORE any 0, and no 0 is written if either write
--- fails: CFG.charge_marker (settings dir: the next plugin start writes 1 after
--- a crash) and CFG.charge_marker_tmp (/tmp: restore.sh writes 1 if it
--- exists). They are removed only after 1 was written successfully.
--- Pausing needs: limit on, a restore.sh with CFG.restore_marker (an older
--- one never switches charging back on), the switch file, a running kusbtab
--- (pid file + comm), its FIFO, a live dead-man timer, and no restore
--- running. The helper checks are read again right after writing 0; if one
--- fails by then, 1 is written back.
--- While paused, "USB" is not required any more (bd71827_ac/online is the
--- live DCIN detect; a real unplug ends the session through kusbtab DISABLE
--- -> restore.sh), so the flag can never make it flap.
+-- ------------------------------------- session check, old charge markers ---
+-- The charge limit is the Smart charge limit plugin's job now (see the header).
+-- What is left here:
+-- - the session check (once at start, then every session_check_s): the
+--   helper is gone (no FIFO) -> stop("helper_gone"); feeds the dead-man.
+-- - clean-up after v0.4.0 and older, which paused charging itself and wrote
+--   two markers before any 0: CFG.charge_marker (settings dir) and
+--   CFG.charge_marker_tmp (/tmp, also read by restore.sh). A marker means
+--   "paused by us": 1 is written over it (never over a 0 that is not ours:
+--   thermal, Smart charge limit), and the markers are removed only after 1
+--   was written. At plugin start and in stop().
 
 local function readFile(p)
     local f = io.open(p, "r")
@@ -448,25 +446,6 @@ end
 
 local function psPath(rel) return CFG.sys .. "/sys/class/power_supply/" .. rel end
 local function switchPath() return psPath("bd71827_bat/charging") end
-
-local function chargeLimitOn()
-    if G_reader_settings and G_reader_settings.nilOrTrue then
-        return G_reader_settings:nilOrTrue("usbtablet_charge_limit")
-    end
-    return true
-end
-
-local QI_SUPPLIES = { "Wireless", "idt_wireless_power", "wireless" }
--- true if a Qi supply is (or may be) online: present and not exactly "0"
-local function qiOnline()
-    for _, n in ipairs(QI_SUPPLIES) do
-        local p = psPath(n .. "/online")
-        if lfs.attributes(p, "mode") ~= nil and readTrim(p) ~= "0" then
-            return true
-        end
-    end
-    return false
-end
 
 local function udcState()
     local dir = CFG.sys .. "/sys/class/udc"
@@ -496,30 +475,15 @@ local function helperAlive()
     return true
 end
 
--- a live dead-man timer (restore.sh's marker "kusbtab-deadman" in its cmdline)
-local function deadmanAlive()
-    local pid = tonumber((readFile(CFG.deadman_pidfile) or ""):match("^%s*(%d+)"))
-    if not pid then return false end
-    local cmd = readFile(CFG.proc .. "/" .. pid .. "/cmdline")
-    return cmd ~= nil and cmd:find("kusbtab-deadman", 1, true) ~= nil
-end
-
 local function markersPresent()
     return lfs.attributes(CFG.charge_marker, "mode") ~= nil
         or lfs.attributes(CFG.charge_marker_tmp, "mode") ~= nil
 end
 
--- /tmp/restore.sh is new enough to switch charging back on
+-- /tmp/restore.sh is new enough (round 9+: --feed-deadman, charge_on)
 local function restoreReady()
     local s = readFile(CFG.restore)
     return s ~= nil and s:find(CFG.restore_marker, 1, true) ~= nil
-end
-
--- Hysteresis (pure; exported for the PC tests). Returns true = keep/pause.
-local function chargeWant(paused, pct, usb, qi, limit_on)
-    if not limit_on or qi or pct == nil then return false end
-    if paused then return pct > CFG.charge_resume end
-    return usb and pct >= CFG.charge_stop
 end
 
 local function chargeOn(why)
@@ -530,33 +494,9 @@ local function chargeOn(why)
         -- done (or nothing left to switch on): drop the markers
         os.remove(CFG.charge_marker)
         os.remove(CFG.charge_marker_tmp)
-        S.chg_paused = false
-        S.chg_wrote = false
     end
     -- write failed: markers kept, so stop()/restore.sh/next start retry
     logger.info("usbtablet: charging switched on:", why, ok and "" or "(write failed)")
-    return ok
-end
-
-local function chargePause(why)
-    -- markers first, so a crash or restore.sh still finds them; no 0 without both
-    if not (writeFile(CFG.charge_marker, "1\n") and writeFile(CFG.charge_marker_tmp, "1\n")) then
-        os.remove(CFG.charge_marker)
-        os.remove(CFG.charge_marker_tmp)
-        logger.warn("usbtablet: cannot write the charge markers; not pausing")
-        return false
-    end
-    S.chg_wrote = true
-    local ok = writeFile(switchPath(), "0")
-    local alive, whynot = helperAlive()
-    if not alive then
-        -- restore may have started meanwhile: never leave a 0 behind it
-        chargeOn("helper went away during the pause (" .. tostring(whynot) .. ")")
-        return false
-    end
-    S.chg_paused = ok
-    -- a failed 0: markers and S.chg_wrote kept, so stop() still writes 1
-    logger.info("usbtablet: charging paused:", why, ok and "" or "(write failed)")
     return ok
 end
 
@@ -570,53 +510,50 @@ local function feedDeadman()
     os.execute(string.format(CFG.feed_cmd, CFG.restore, CFG.deadman_s, CFG.restore, CFG.deadman_s))
 end
 
-local function chargeCheck()
+-- The Smart charge limit plugin's API (PluginShare.smartcharge, api 1), or nil.
+-- Looked up at every use (never rely on the plugin load order).
+local function smartcharge()
+    local ok, PS = pcall(require, "pluginshare")
+    local sc = ok and type(PS) == "table" and PS.smartcharge or nil
+    if type(sc) == "table" and sc.api == 1 then return sc end
+    return nil
+end
+
+-- Once at session start: let Smart charge limit decide now instead of within
+-- its next 60 s check. Never hold(): that would keep charging on to 100 %.
+local function smartchargeCheck()
+    local sc = smartcharge()
+    if sc and type(sc.check) == "function" then pcall(sc.check, "usbtablet") end
+end
+
+local function sessionCheck()
     if udcState() == "configured" then S.ever_configured = true end
     -- kusbtab and restore.sh both remove the FIFO: the helper is gone
     if (lfs.symlinkattributes or lfs.attributes)(CFG.fifo, "mode") ~= "named pipe" then
         stop("helper_gone")
         return
     end
-    local limit_on = chargeLimitOn()
-    local pct = tonumber((readFile(psPath("bd71827_bat/capacity")) or ""):match("%d+"))
-    local usb = readTrim(psPath("bd71827_ac/online")) == "1"
-    local qi = qiOnline()
-    local sw = readTrim(switchPath())
-    S.chg_pct = pct
-    local want = chargeWant(S.chg_paused, pct, usb, qi, limit_on)
-    if want and not (sw and restoreReady() and helperAlive() and deadmanAlive()) then want = false end
-    if want then
-        if not S.chg_paused then
-            chargePause(string.format("at %d%% on USB", pct))
-        elseif sw ~= "0" then
-            chargePause(string.format("switched back on by something else (at %d%%)", pct))
-        end
-    elseif S.chg_paused then   -- never a 0 we did not write (thermal, other plugins)
-        chargeOn(string.format("at %s%% (usb %s, qi %s, limit %s)", tostring(pct),
-            tostring(usb), tostring(qi), tostring(limit_on)))
-    end
     if S.active then feedDeadman() end
 end
 
-local chargeTick
-chargeTick = function()
+local sessionTick
+sessionTick = function()
     if not S.active then return end
-    local ok, err = pcall(chargeCheck)
+    local ok, err = pcall(sessionCheck)
     if not ok then
-        logger.err("usbtablet: charge check failed:", err)
-        stop("lua_error", "charge limit: " .. tostring(err))
+        logger.err("usbtablet: session check failed:", err)
+        stop("lua_error", "session check: " .. tostring(err))
         return
     end
-    if S.active then UIManager:scheduleIn(CFG.charge_check_s, chargeTick) end
+    if S.active then UIManager:scheduleIn(CFG.session_check_s, sessionTick) end
 end
 
--- stop(): synchronous, before restore.sh runs
+-- stop(): synchronous, before restore.sh runs. Only an old version's pause.
 local function chargeEnd()
-    UIManager:unschedule(chargeTick)
-    if S.chg_paused or S.chg_wrote or markersPresent() then
-        chargeOn("session end")
+    UIManager:unschedule(sessionTick)
+    if markersPresent() then
+        chargeOn("session end (pause marker of an older version)")
     end
-    S.chg_wrote = false
 end
 
 -- ------------------------------------------------------- restore -------
@@ -893,14 +830,13 @@ local function settingRows()
         { "usbtablet_draw_side", _("DRAW button side"), { _("Left"), _("Right") }, { "left", "right" }, drawSide() },
         { "usbtablet_orientation", _("Screen (Mouse & draw)"), { _("Portrait"), _("Landscape") }, { "portrait", "landscape" }, orientation() },
         { "usbtablet_monitor", _("Monitor shape (Pen tablet)"), { "16:9", "16:10", _("Stretch") }, MONITORS, monitorShape() },
-        { "usbtablet_charge_limit", string.format(_("Charge limit %d–%d%%"), CFG.charge_stop, CFG.charge_resume),
-          { _("On"), _("Off") }, { true, false }, nil },
     }
 end
 
 local Layout = {}
 
--- start / settings / more. info = { battery = n or nil, cable = text }
+-- start / settings / more. info = { battery = n or nil, cable = text } (start),
+-- { charge = { line1, line2 } } (settings: the Smart charge limit state)
 function Layout.menu(w, h, page, info)
     local land = w > h
     local L = { w = w, h = h, kind = "menu", page = page, els = {} }
@@ -909,8 +845,8 @@ function Layout.menu(w, h, page, info)
     E[#E + 1] = { id = "title", x = 70, y = 60, w = w - 300, h = 120, texts = { txt(title, 70, 60, 84, { bold = true, a = "la", maxw = w - 300, maxh = 125 }) } }
     E[#E + 1] = closeButton(w)
     if page == "settings" then
-        local charge_on = not (G_reader_settings and G_reader_settings.nilOrTrue) or G_reader_settings:nilOrTrue("usbtablet_charge_limit")
-        for i, r in ipairs(settingRows()) do
+        local rows = settingRows()
+        for i, r in ipairs(rows) do
             local x, y, rw, bh, by
             if land then
                 x, y, rw = 70 + 779 * ((i - 1) % 2), 230 + 300 * math.floor((i - 1) / 2), 729
@@ -924,12 +860,28 @@ function Layout.menu(w, h, page, info)
             local n = #r[3]
             local bw = (rw - 20 * (n - 1)) / n
             for j = 1, n do
-                local sel
-                if r[1] == "usbtablet_charge_limit" then sel = (r[4][j] == charge_on) else sel = (r[4][j] == r[5]) end
+                local sel = (r[4][j] == r[5])
                 local b = button("opt:" .. i .. ":" .. j, x + (j - 1) * (bw + 20), by, bw, bh, r[3][j], 42, { on = sel })
                 b.row = i
                 E[#E + 1] = b
             end
+        end
+        -- the charge limit: read-only, from the Smart charge limit plugin
+        -- (the next row slot; landscape: alone on its row, so full width)
+        local c = info and info.charge
+        if c then
+            local i = #rows + 1
+            local x, y, rw, ly
+            if land then
+                x, y, rw, ly = 70, 230 + 300 * math.floor((i - 1) / 2), w - 140, 70
+            else
+                x, y, rw, ly = 70, 250 + 270 * (i - 1), w - 140, 80
+            end
+            E[#E + 1] = { id = "rowtitle:charge", x = x, y = y, w = rw, h = 70,
+                          texts = { txt(_("Charge limit"), x + 2, y, 46, { bold = true, a = "la", maxw = rw - 4, maxh = 70 }) } }
+            local texts = { txt(c[1] or "", x + 2, y + ly, 42, { a = "la", maxw = rw - 4, maxh = 60 }) }
+            if c[2] then texts[2] = txt(c[2], x + 2, y + ly + 60, 38, { grey = true, a = "la", maxw = rw - 4, maxh = 56 }) end
+            E[#E + 1] = { id = "charge", x = x, y = y + ly, w = rw, h = 120, texts = texts }
         end
         return L
     end
@@ -1841,9 +1793,10 @@ stop = function(reason, detail)
     UIManager:unschedule(exitDisarm)
     local cok, cerr = pcall(chargeEnd)
     if not cok then
-        logger.err("usbtablet: switching charging back on failed:", cerr)
+        logger.err("usbtablet: session end (old charge markers) failed:", cerr)
+        UIManager:unschedule(sessionTick)
         pcall(function()
-            if (S.chg_paused or S.chg_wrote) and lfs.attributes(switchPath(), "mode") == "file" then
+            if markersPresent() and lfs.attributes(switchPath(), "mode") == "file" then
                 writeFile(switchPath(), "1")
             end
         end)
@@ -1976,7 +1929,6 @@ local function openSession(mode, fd)
     S.ka_scheduled = false
     S.frames_sent, S.frames_dropped, S.cmds_sent = 0, 0, 0
     S.last_activity = nil
-    S.chg_paused, S.chg_wrote, S.chg_pct = false, false, nil
     S.last_feed, S.feeds = nil, 0
     S.ever_configured = false
     S.area = area
@@ -1999,9 +1951,9 @@ local function openSession(mode, fd)
         local Screen = buildScreenClass()
         S.widget = Screen:new{}
         UIManager:show(S.widget, "full")
-        -- charge limit / dead-man feeding: once now, then every minute
-        UIManager:unschedule(chargeTick)
-        UIManager:nextTick(chargeTick)
+        -- session check (dead-man feeding, helper gone): once now, then every minute
+        UIManager:unschedule(sessionTick)
+        UIManager:nextTick(sessionTick)
         UIManager:unschedule(sessionPoll)
         UIManager:scheduleIn(CFG.session_poll_s, sessionPoll)
     end)
@@ -2010,6 +1962,8 @@ local function openSession(mode, fd)
         stop("start_failed", tostring(err))
         return false
     end
+    -- the charge limit is Smart charge limit's (if installed): one check now
+    smartchargeCheck()
     logger.info("usbtablet: session on (", mode, "), fd", fd, "rotation", prev, "->", want,
                 "area", area.w, "x", area.h, "phase", S.phase)
     return true
@@ -2271,6 +2225,26 @@ local function menuInfo()
     return { battery = pct, cable = out and _("cable unplugged") or _("cable plugged in") }
 end
 
+-- The Smart charge limit plugin's state for the Settings screen (two lines).
+local function chargeInfo()
+    local sc = smartcharge()
+    if not sc then
+        return { _("Install the Smart charge limit plugin."), _("The charge limit is now a separate plugin.") }
+    end
+    local st
+    if type(sc.status) == "function" then
+        local ok, r = pcall(sc.status)
+        if ok then st = r end
+    end
+    local where = _("Change it in Settings › Device › Smart charge limit.")
+    if type(st) ~= "table" then return { _("Unknown (Smart charge limit)"), where } end
+    if not st.enabled then return { _("Off (Smart charge limit)"), where } end
+    if st.active == false then return { _("On, but not working right now"), _("See Settings › Device › Smart charge limit.") } end
+    local stop_, resume = tonumber(st.stop), tonumber(st.resume)
+    if not (stop_ and resume) then return { _("On (Smart charge limit)"), where } end
+    return { string.format(_("On: pause at %d %%, resume at %d %%"), stop_, resume), where }
+end
+
 local function buildMenuClass()
     if MenuScreen then return MenuScreen end
     local Geom = require("ui/geometry")
@@ -2285,7 +2259,10 @@ local function buildMenuClass()
         self:relayout()
     end
     function MenuScreen:relayout()
-        self.lay = Layout.menu(self.dimen.w, self.dimen.h, self.page, self.page == "start" and menuInfo() or nil)
+        local info
+        if self.page == "start" then info = menuInfo()
+        elseif self.page == "settings" then info = { charge = chargeInfo() } end
+        self.lay = Layout.menu(self.dimen.w, self.dimen.h, self.page, info)
     end
     function MenuScreen:goPage(page)
         self.page = page
@@ -2384,8 +2361,8 @@ function UsbTablet:onOutOfScreenSaver() pcall(pendingAfterScreensaver) end
 -- for the PC test harness only
 UsbTablet._test = { S = S, CFG = CFG, start = start, stop = function(...) return stop(...) end,
                     screen_class = function() return buildScreenClass() end,
-                    keepaliveTick = keepaliveTick, chargeTick = chargeTick,
-                    chargeWant = chargeWant, helperAlive = helperAlive,
+                    keepaliveTick = keepaliveTick, sessionTick = sessionTick,
+                    helperAlive = helperAlive, chargeInfo = chargeInfo,
                     cancelSetup = function(...) return cancelSetup(...) end,
                     setupSteps = setupSteps, copyCmd = copyCmd,
                     Layout = Layout, hitTest = hitTest, monitorArea = monitorArea,

@@ -6,7 +6,7 @@ The FIFO is real; the reader is the native kusbtab --selftest --touch-src
 (started by the shell script), whose printed coordinates the script checks.
 
 usage: luajit usbtablet_test.lua PLUGIN_DIR WORKDIR SCENARIO
-  SCENARIO = main | modes | ui | gone | refuse | eagain | charge | onetap
+  SCENARIO = main | modes | ui | gone | refuse | eagain | session | onetap
 ]]
 local PLUGIN_DIR, W, SCEN = arg[1], arg[2], arg[3]
 local ffi = require("ffi")
@@ -91,6 +91,10 @@ package.preload["libs/libkoreader-lfs"] = function()
         end,
     }
 end
+-- KOReader's PluginShare (plain table). The plugin looks smartcharge up at use
+-- time; the tests set package.loaded.pluginshare.smartcharge after loading it.
+package.loaded["pluginshare"] = {}
+
 -- KOReader's global settings object (nilOrTrue / saveSetting)
 G_reader_settings = {
     data = {},
@@ -241,7 +245,7 @@ KA = T.keepaliveTick
 assert(type(KA) == "function")
 CFG.fifo = W .. "/kusbtab.fifo"
 CFG.restore = W .. "/restore.sh"
--- charge limit: a fake sysfs below W/sys (absent = no charger, never pauses)
+-- a fake sysfs below W/sys (battery, charger, UDC state)
 CFG.sys = W .. "/sys"
 CFG.pidfile = W .. "/kusbtab.pid"
 CFG.restore_lock = W .. "/kusbtab.restore.lock"
@@ -692,6 +696,14 @@ if SCEN == "modes" then
         "modes: round-10 names still work (mousepad, tablet)")
 end
 
+-- Smart charge limit stubs: missing, off, on 80/40, status() not a table
+local SC_VARIANTS = {
+    { "missing", nil },
+    { "off", { api = 1, status = function() return { api = 1, enabled = false, stop = 80, resume = 40 } end } },
+    { "on", { api = 1, status = function() return { api = 1, enabled = true, stop = 80, resume = 40 } end } },
+    { "unknown", { api = 1, status = function() return nil end } },
+}
+
 if SCEN == "ui" then
     -- 1. every layout: in bounds, every text bounded, buttons do not overlap,
     --    paints without error, painted texts fit (measured by the stub)
@@ -700,9 +712,15 @@ if SCEN == "ui" then
     local Lay = T.Layout
     for _, o in ipairs({ { 1236, 1648, "portrait" }, { 1648, 1236, "landscape" } }) do
         local w, h, on = o[1], o[2], o[3]
-        for _, page in ipairs({ "start", "settings", "more" }) do
+        for _, page in ipairs({ "start", "more" }) do
             add("menu-" .. page .. "-" .. on, Lay.menu(w, h, page, { battery = 77, cable = "cable unplugged" }))
         end
+        -- Settings with each Smart charge limit state (texts from the plugin)
+        for _, v in ipairs(SC_VARIANTS) do
+            package.loaded.pluginshare = { smartcharge = v[2] }
+            add("menu-settings-sc" .. v[1] .. "-" .. on, Lay.menu(w, h, "settings", { charge = T.chargeInfo() }))
+        end
+        package.loaded.pluginshare = {}
         for row = 1, 6 do add("setup-" .. row .. "-" .. on, Lay.setup(w, h, "absmouse", row)) end
         add("plug-" .. on, Lay.plug(w, h))
         for _, st in ipairs({ "unplug", "wait", "done" }) do add("after-" .. st .. "-" .. on, Lay.after(w, h, st)) end
@@ -758,7 +776,26 @@ if SCEN == "ui" then
             end
         end
     end
-    chk(#layouts == 57, "ui: " .. #layouts .. " layouts built (portrait, landscape, both DRAW sides, 3 monitor shapes)")
+    chk(#layouts == 63, "ui: " .. #layouts .. " layouts built (portrait, landscape, both DRAW sides, 3 monitor shapes, 4 charge states)")
+    -- the Settings charge line follows Smart charge limit's state
+    local function charge_text(L) for _, e in ipairs(L.els) do if e.id == "charge" then return e.texts[1].t, e.hit end end end
+    local want_txt = { missing = "Install the Smart charge limit", off = "Off (Smart charge limit)",
+                       on = "On: pause at 80 %, resume at 40 %", unknown = "Unknown (Smart charge limit)" }
+    local cs_ok = 0
+    for _, it in ipairs(layouts) do
+        local v = it.name:match("^menu%-settings%-sc(%a+)%-")
+        if v then
+            local t, hit = charge_text(it.L)
+            if t and t:find(want_txt[v], 1, true) and not hit then cs_ok = cs_ok + 1
+            else print("    " .. it.name .. ": " .. tostring(t)) end
+        end
+    end
+    chk(cs_ok == 8, "ui: Settings shows the Smart charge limit state (missing / off / on 80-40 / unknown), not tappable")
+    package.loaded.pluginshare = { smartcharge = { api = 2, status = function() return { enabled = true, stop = 80, resume = 40 } end } }
+    chk(T.chargeInfo()[1]:find("Install", 1, true) ~= nil, "ui: an API other than 1 counts as missing")
+    package.loaded.pluginshare = { smartcharge = { api = 1, status = function() error("boom") end } }
+    chk(T.chargeInfo()[1]:find("Unknown", 1, true) ~= nil, "ui: status() raising: 'Unknown', no error")
+    package.loaded.pluginshare = {}
     chk(#bad_bounds == 0, "ui: every element inside the screen " .. table.concat(bad_bounds, ", "))
     chk(#bad_text == 0, "ui: every text has a width and height bound inside its box and the screen " .. table.concat(bad_text, ", "))
     chk(#bad_overlap == 0, "ui: tappable elements never overlap " .. table.concat(bad_overlap, ", "))
@@ -1039,15 +1076,30 @@ if SCEN == "ui" then
         if not g or g.y < 250 + 270 or g.y > 250 + 270 + 80 + 10 then all_row = false end
     end
     chk(all_row and #UI.dirty - d0 == 2, "settings: only that row's buttons are refreshed")
-    tap_id("opt:1:4"); tap_id("opt:3:2"); tap_id("opt:4:2"); tap_id("opt:5:2")
+    tap_id("opt:1:4"); tap_id("opt:3:2"); tap_id("opt:4:2")
     chk(G_reader_settings.data.usbtablet_mouse_speed == 200 and G_reader_settings.data.usbtablet_orientation == "landscape"
-        and G_reader_settings.data.usbtablet_monitor == "16:10" and G_reader_settings.data.usbtablet_charge_limit == false,
-        "settings: speed 2x, landscape, 16:10, charge limit off saved")
+        and G_reader_settings.data.usbtablet_monitor == "16:10",
+        "settings: speed 2x, landscape, 16:10 saved")
     local sel = {}
     for _, e in ipairs(M.lay.els) do if e.inv then sel[e.id] = true end end
-    chk(sel["opt:1:4"] and sel["opt:2:2"] and sel["opt:3:2"] and sel["opt:4:2"] and sel["opt:5:2"] and not sel["opt:5:1"], "settings: the chosen options are shown selected")
-    tap_id("opt:5:1"); tap_id("opt:2:1"); tap_id("opt:3:1"); tap_id("opt:4:1"); tap_id("opt:1:2")
-    chk(G_reader_settings.data.usbtablet_charge_limit == true and G_reader_settings.data.usbtablet_draw_side == "left", "settings: back to defaults")
+    chk(sel["opt:1:4"] and sel["opt:2:2"] and sel["opt:3:2"] and sel["opt:4:2"], "settings: the chosen options are shown selected")
+    local opt5, chg = false, nil
+    for _, e in ipairs(M.lay.els) do
+        if e.id:find("^opt:5:") then opt5 = true end
+        if e.id == "charge" then chg = e end
+    end
+    chk(not opt5 and chg and not chg.hit and chg.texts[1].t:find("Install the Smart charge limit", 1, true),
+        "settings: no charge limit buttons; the line says to install Smart charge limit (none installed)")
+    tap_id("charge")
+    chk(M.page == "settings", "settings: tapping the charge line does nothing")
+    package.loaded.pluginshare = { smartcharge = SC_VARIANTS[3][2] }
+    tap_id("close"); tap_id("settings")
+    for _, e in ipairs(M.lay.els) do if e.id == "charge" then chg = e end end
+    chk(chg and chg.texts[1].t:find("80 %", 1, true), "settings: reopened, the line shows Smart charge limit's state (looked up at use)")
+    package.loaded.pluginshare = {}
+    tap_id("opt:2:1"); tap_id("opt:3:1"); tap_id("opt:4:1"); tap_id("opt:1:2")
+    chk(G_reader_settings.data.usbtablet_draw_side == "left", "settings: back to defaults")
+    chk(G_reader_settings.data.usbtablet_charge_limit == nil, "settings: the old usbtablet_charge_limit key is never written")
     tap_id("close"); tap_id("close")
     chk(S.menu == nil, "menu: close on start closes it")
     -- a tile starts its mode (the helper runs: at once)
@@ -1102,16 +1154,19 @@ if SCEN == "eagain" then
     T.stop("close")
 end
 
-if SCEN == "charge" then
+if SCEN == "session" then
+    -- v0.5.0: no charge limit here (it is the Smart charge limit plugin's).
     -- reader: a native kusbtab --selftest copied as "kusbtab" (comm), its pid
     -- in W/kusbtab.pid; W/restore_c.sh carries the round-9 marker and only
     -- records its first argument. A fake sysfs below W/sys.
     CFG.restore = W .. "/restore_c.sh"
-    CFG.charge_check_s = 3600            -- ticks are driven by hand below
+    -- the shipped timing: the check feeds the dead-man in time
+    local cs, fe, dm = CFG.session_check_s, CFG.feed_every_s, CFG.deadman_s
+    chk(cs == 60 and cs <= fe and fe + cs < dm, string.format("timing: check every %s s, feed every %s s, dead-man %s s", cs, fe, dm))
+    CFG.session_check_s = 3600           -- ticks are driven by hand below
     local PS = W .. "/sys/sys/class/power_supply/"
     local SW = PS .. "bd71827_bat/charging"
     CFG.charge_marker_tmp = W .. "/kusbtab.charge_paused"
-    CFG.deadman_pidfile = W .. "/kusbtab.deadman.pid"    -- the shell starts a fake timer
     local raw_open = io.open
     local function put(p, v)
         os.execute("mkdir -p '" .. p:match("^(.*)/[^/]*$") .. "'")
@@ -1121,8 +1176,8 @@ if SCEN == "charge" then
     local function get(p) local f = raw_open(p); if not f then return nil end
         local s = f:read("*a"); f:close(); return (s:gsub("%s+$", "")) end
     local function exists(p) local f = raw_open(p); if f then f:close() end; return f ~= nil end
-    -- The driver shows "charging" as (DCIN detect && CHG_EN): the plugin's
-    -- READS of the switch see ac/online AND the raw file; writes set CHG_EN.
+    -- The driver shows "charging" as (DCIN detect && CHG_EN): READS of the
+    -- switch see ac/online AND the raw file; writes set CHG_EN.
     io.open = function(p, m)
         if p == SW and (m == nil or m == "r") then
             local en = get(SW)
@@ -1135,120 +1190,96 @@ if SCEN == "charge" then
         return raw_open(p, m)
     end
     local tmarker = CFG.charge_marker_tmp
+    local marker = CFG.charge_marker
     local function cap(v) put(PS .. "bd71827_bat/capacity", tostring(v)) end
+    local UDC = W .. "/sys/sys/class/udc/11211000.usb/state"
     local function sys(pct, ac, qi, sw, udc)
         cap(pct); put(PS .. "bd71827_ac/online", ac); put(PS .. "Wireless/online", qi)
         if sw then put(SW, sw) end
-        put(W .. "/sys/sys/class/udc/11211000.usb/state", udc or "configured")
+        put(UDC, udc or "configured")
     end
-    local tick = T.chargeTick
-    local marker = CFG.charge_marker
+    -- a hand-driven check stands in for the queued one (as when its timer fires)
+    local function tick() UI:unschedule(T.sessionTick); T.sessionTick() end
     local function feeds()
         local f = io.open(W .. "/restore.marker"); if not f then return 0 end
         local n = 0; for l in f:lines() do if l:find("^ran %-%-feed%-deadman") then n = n + 1 end end
         f:close(); return n
     end
+    local function old_pause() put(marker, "1"); put(tmarker, "1"); put(SW, "0") end
+    local function ticks_queued()
+        local n = 0; for _, t in ipairs(UI.tasks) do if t.f == T.sessionTick then n = n + 1 end end; return n
+    end
+    -- Smart charge limit stub (set after loading the plugin: proves the
+    -- lookup at use time). hold()/release() must never be called.
+    local sc_calls, sc_holds = {}, 0
+    local SC = { api = 1,
+        check = function(r) sc_calls[#sc_calls + 1] = r; return false end,
+        status = function() return { api = 1, enabled = true, stop = 80, resume = 40 } end,
+        hold = function() sc_holds = sc_holds + 1; return true end,
+        release = function() sc_holds = sc_holds + 1; return true end,
+        supported = function() return { usb = true, qi = true } end }
+    package.loaded.pluginshare = { smartcharge = SC }
 
-    -- 1. the hysteresis itself (pure)
-    local want = T.chargeWant
-    chk(want(false, 79, true, false, true) == false, "want: 79 % on USB: charge")
-    chk(want(false, 80, true, false, true) == true, "want: 80 % on USB: pause")
-    chk(want(false, 95, false, false, true) == false, "want: 95 % but not USB: never pause")
-    chk(want(true, 60, false, false, true) == true, "want: paused, 60 %, charger flag gone: stay paused")
-    chk(want(true, 41, true, false, true) == true, "want: paused at 41 %: stay paused")
-    chk(want(true, 40, true, false, true) == false, "want: paused at 40 %: resume")
-    chk(want(false, 90, true, true, true) == false and want(true, 90, true, true, true) == false, "want: Qi online: never paused")
-    chk(want(true, 90, true, false, false) == false and want(false, 90, true, false, false) == false, "want: limit off: never paused")
-    chk(want(true, nil, true, false, true) == false, "want: capacity unreadable: charge")
+    -- 1. the charge limit code is gone
+    chk(T.chargeWant == nil and T.chargeTick == nil and CFG.charge_stop == nil and CFG.charge_resume == nil
+        and CFG.charge_check_s == nil and type(T.sessionTick) == "function", "no charge limit left in the plugin; sessionTick exported")
+    chk(G_reader_settings.data.usbtablet_charge_limit == nil, "the old usbtablet_charge_limit setting is not touched")
 
-    -- 2. the charge limit is ON by default (the setting is in the Settings screen, tested in "ui")
-    chk(G_reader_settings.data.usbtablet_charge_limit == nil, "charge limit: default (nil) = on")
-
-    -- 3. a session on USB
-    sys(79, "1", "0", "1")
-    chk(start_tablet("mousedraw"), "charge: session started")
-    chk(get(SW) == "1" and not S.chg_paused and not exists(marker), "79 %: charging stays on (start check ran)")
+    -- 2. a session on USB at 85 %: the switch is never touched, no markers
+    sys(85, "1", "0", "1")
+    chk(start_tablet("mousedraw"), "session: started")
+    chk(#sc_calls == 1 and sc_calls[1] == "usbtablet", "Smart charge limit: check(\"usbtablet\") called once at start ("
+        .. #sc_calls .. " calls)")
     run_for(400)
     chk(S.feeds == 1 and feeds() == 1, "UDC configured + kusbtab running: dead-man fed once at start (" .. feeds() .. ")")
-    cap(80); tick()
-    chk(get(SW) == "0" and S.chg_paused and exists(marker) and exists(tmarker), "80 %: charging paused, both markers written")
-    tick(); run_for(300)
+    chk(ticks_queued() == 1, "one session check queued (every " .. CFG.session_check_s .. " s here; 60 s on the Kindle)")
+    cap(95); tick(); cap(100); tick(); tick(); run_for(300)
+    chk(get(SW) == "1" and not exists(marker) and not exists(tmarker), "85-100 % on USB, several checks: charging left on, no markers")
+    chk(#sc_calls == 1 and sc_holds == 0, "the minute checks never call check() again; hold()/release() never called")
     chk(S.feeds == 1 and feeds() == 1, "dead-man: not fed again within 240 s")
-    put(PS .. "bd71827_ac/online", "0"); cap(60); tick()
-    chk(get(SW) == "0" and S.chg_paused, "60 %, charger flag 0 while paused: stays paused (no flapping)")
-    put(SW, "1"); tick()
-    chk(get(SW) == "1" and S.chg_paused, "CHG_EN set to 1 by something else, no charger: switch reads 0, nothing to re-assert")
-    put(PS .. "bd71827_ac/online", "1"); tick()
-    chk(get(SW) == "0" and S.chg_paused, "charger back, switch reads 1: 0 written again")
-    cap(41); tick()
-    chk(get(SW) == "0", "41 %: still paused")
-    cap(40); tick()
-    chk(get(SW) == "1" and not S.chg_paused and not exists(marker) and not exists(tmarker), "40 %: charging on, both markers removed")
+    chk(ticks_queued() == 1, "still exactly one session check queued")
     put(SW, "0"); tick()
-    chk(get(SW) == "0" and not S.chg_paused, "40 %, not paused by us, CHG_EN 0 (thermal): left alone")
-    put(SW, "1")
-    cap(70); tick()
-    chk(get(SW) == "1" and not S.chg_paused, "70 % after the resume: keeps charging (hysteresis)")
-    -- Qi
-    cap(85); put(PS .. "Wireless/online", "1"); tick()
-    chk(get(SW) == "1" and not S.chg_paused, "Qi online at 85 %: not paused")
-    put(PS .. "Wireless/online", ""); tick()
-    chk(get(SW) == "1", "Qi flag unreadable/empty: counts as maybe Qi, not paused")
-    put(PS .. "Wireless/online", "0"); tick()
-    chk(get(SW) == "0" and S.chg_paused, "Qi off, 85 % on USB: paused")
-    put(PS .. "Wireless/online", "1"); tick()
-    chk(get(SW) == "1" and not S.chg_paused, "Qi appears while paused: charging on")
-    put(PS .. "Wireless/online", "0")
-    -- limit off while paused
-    tick(); chk(get(SW) == "0", "paused again")
-    G_reader_settings.data.usbtablet_charge_limit = false; tick()
-    chk(get(SW) == "1" and not S.chg_paused, "limit switched off: charging on")
-    put(SW, "0"); tick()
-    chk(get(SW) == "0", "limit off: a 0 that is not ours is left alone")
-    put(SW, "1"); G_reader_settings.data.usbtablet_charge_limit = nil
-    -- gates
-    CFG.restore = W .. "/restore.sh"   -- old restore.sh (no marker)
-    tick()
-    chk(get(SW) == "1" and not S.chg_paused, "restore.sh without the round-9 marker: never paused")
-    CFG.restore = W .. "/restore_c.sh"
-    local pidtext = get(CFG.pidfile)
-    put(CFG.pidfile, tostring(1))       -- pid 1 is not kusbtab
-    tick()
-    chk(get(SW) == "1" and S.active, "pid file names a non-kusbtab: not paused (session goes on)")
-    put(CFG.pidfile, pidtext)
-    os.execute("mkdir '" .. CFG.restore_lock .. "'")
-    tick()
-    chk(get(SW) == "1", "restore lock present: not paused")
-    os.execute("rmdir '" .. CFG.restore_lock .. "'")
-    os.remove(SW); tick()
-    chk(not exists(SW) and not S.chg_paused, "no switch file: nothing paused, no file created")
-    put(SW, "1")
-    os.rename(CFG.deadman_pidfile, CFG.deadman_pidfile .. ".x"); tick()
-    chk(get(SW) == "1" and not S.chg_paused, "no live dead-man timer: not paused")
-    os.rename(CFG.deadman_pidfile .. ".x", CFG.deadman_pidfile)
-    CFG.charge_marker_tmp = W .. "/no/such/dir/kusbtab.charge_paused"; tick()
-    chk(get(SW) == "1" and not S.chg_paused and not exists(marker), "a marker cannot be written: no 0 written")
-    CFG.charge_marker_tmp = tmarker
-    -- race: the helper goes away between the check and the write of 0
-    local real_open = io.open
-    io.open = function(p, m)
-        if p == SW and m == "w" then os.rename(CFG.pidfile, CFG.pidfile .. ".x") end
-        return real_open(p, m)
-    end
-    tick()
-    io.open = real_open
-    os.rename(CFG.pidfile .. ".x", CFG.pidfile)
-    chk(get(SW) == "1" and not S.chg_paused and not exists(marker), "helper gone right after the write of 0: 1 written back")
+    chk(get(SW) == "0", "a 0 written by someone else (Smart charge limit, thermal): left alone by the check")
     -- feeding stops when the bus is not configured
-    S.last_feed = nil; put(W .. "/sys/sys/class/udc/11211000.usb/state", "suspended")
+    S.last_feed = nil; put(UDC, "suspended")
     local f0 = S.feeds; tick(); run_for(300)
     chk(S.feeds == f0, "UDC 'suspended': dead-man not fed")
-    put(W .. "/sys/sys/class/udc/11211000.usb/state", "configured")
+    put(UDC, "configured")
     S.last_feed = nil; tick(); run_for(300)
-    chk(S.feeds == f0 + 1, "UDC 'configured' again: fed")
+    chk(S.feeds == f0 + 1 and feeds() == f0 + 1, "UDC 'configured' again: fed")
+    S.last_feed = os.time() - CFG.feed_every_s - 1; tick(); run_for(300)
+    chk(S.feeds == f0 + 2 and feeds() == f0 + 2, "240 s after the last feed: fed again (the session outlives the 600 s dead-man)")
+    CFG.restore = W .. "/no_such_restore.sh"; S.last_feed = nil; tick(); run_for(300)
+    chk(S.feeds == f0 + 2 and S.active, "restore.sh without the round-9 marker: not fed (session goes on)")
+    CFG.restore = W .. "/restore_c.sh"
     T.stop("close"); run_for(300)
+    chk(not S.active and get(SW) == "0", "stop without an old marker: a 0 that is not ours is left alone")
+    chk(ticks_queued() == 0, "stop: the session check is unscheduled")
+    put(SW, "1")
+    tick()
+    chk(not S.active and #sc_calls == 1, "a stray check after stop does nothing")
+    run_for(1200)   -- let kusbtab reopen the FIFO
+    if S.after then UI:close(S.after) end
 
-    -- 4. every way out of a paused session switches charging back on
+    -- 3. Smart charge limit missing, another API version, or a check() that
+    --    raises: the session starts all the same
+    local variants = {
+        { "not installed", {} },
+        { "api 2", { smartcharge = { api = 2, check = function() sc_calls[#sc_calls + 1] = "api2" end } } },
+        { "check() raises", { smartcharge = { api = 1, check = function() error("boom") end } } },
+        { "no pluginshare module", nil },
+    }
+    for _, v in ipairs(variants) do
+        package.loaded.pluginshare = v[2]
+        local n0 = #sc_calls
+        chk(start_tablet() and #sc_calls == n0, "Smart charge limit " .. v[1] .. ": session starts, nothing called")
+        T.stop("close"); run_for(1200)
+        if S.after then UI:close(S.after) end
+    end
+    package.loaded.pluginshare = { smartcharge = SC }
+
+    -- 4. every way out: session stopped, restore.sh started; an old
+    --    version's pause marker is honoured (1 written, markers removed)
     local exits = {
         { "EXIT twice", function() local x, y = el_raw("exit"); feed(down(0, x, y)); feed(up(0)); feed(down(0, x, y)); feed(up(0)) end },
         { "suspend", function() UI:broadcast("Suspend") end },
@@ -1259,8 +1290,7 @@ if SCEN == "charge" then
         { "power off", function() inst_reader:onPowerOff() end },
         { "screen closed", function() UI:close(S.widget) end },
         { "Lua error in the touch handler", function() feed({ ev(EV_ABS, TID, nil) }) end },
-        { "Lua error in the charge check", function() put(PS .. "bd71827_bat/capacity", "85")
-            CFG.pidfile = nil; tick(); CFG.pidfile = W .. "/kusbtab.pid" end },
+        { "Lua error in the session check", function() S.last_feed = "x"; tick() end },
         { "helper gone (FIFO removed; seen by the minute check)", function()
             os.rename(CFG.fifo, CFG.fifo .. ".x"); tick(); os.rename(CFG.fifo .. ".x", CFG.fifo) end },
     }
@@ -1268,11 +1298,11 @@ if SCEN == "charge" then
     for _, e in ipairs(exits) do
         local rr0 = restore_runs()
         if start_tablet() then
-            chk(get(SW) == "0" and S.chg_paused and exists(marker), e[1] .. ": paused at 85 % by the start check")
+            old_pause()
             e[2]()
             run_for(300)
             chk(not S.active, e[1] .. ": session stopped")
-            chk(get(SW) == "1" and not exists(marker) and not S.chg_paused, e[1] .. ": charging back on, marker gone")
+            chk(get(SW) == "1" and not exists(marker) and not exists(tmarker), e[1] .. ": old pause marker -> charging on, markers gone")
             chk(restore_runs() > rr0, e[1] .. ": restore.sh started")
         else
             chk(false, e[1] .. ": could not start")
@@ -1283,17 +1313,19 @@ if SCEN == "charge" then
     end
 
     -- 4b. writing 1 fails at stop: markers kept for the retries
-    chk(start_tablet() and get(SW) == "0" and S.chg_paused, "4b: paused session")
+    chk(start_tablet(), "4b: session")
+    old_pause()
     local ro = io.open
     io.open = function(p, m) if p == SW and m == "w" then return nil end return ro(p, m) end
     T.stop("close")
     io.open = ro
     run_for(1200)
     chk(get(SW) == "0" and exists(marker) and exists(tmarker), "write of 1 failed at stop: both markers kept")
+    if S.after then UI:close(S.after) end
 
     -- 5. crash recovery at the next plugin start (markers from 4b)
     Plugin:new{ ui = fake_ui }
-    chk(get(SW) == "1" and not exists(marker) and not exists(tmarker), "next start after a crash: our markers -> charging on, markers removed")
+    chk(get(SW) == "1" and not exists(marker) and not exists(tmarker), "next start after a crash: old markers -> charging on, markers removed")
     put(SW, "0"); put(tmarker, "1")
     Plugin:new{ ui = fake_ui }
     chk(get(SW) == "1" and not exists(tmarker), "next start, only the /tmp marker: charging on")
@@ -1301,6 +1333,7 @@ if SCEN == "charge" then
     Plugin:new{ ui = fake_ui }
     chk(get(SW) == "0", "next start, no marker: a 0 that is not ours is left alone")
     put(SW, "1")
+    chk(#sc_calls == 1 + #exits + 1 and sc_holds == 0, "check(\"usbtablet\") once per session start, never hold() (" .. #sc_calls .. ")")
     io.open = raw_open
 end
 
@@ -1351,7 +1384,7 @@ if SCEN == "onetap" then
             os.execute("cmp -s " .. W .. "/kusbtab " .. W .. "/plug_helper/kusbtab") == true, "onetap ok: kusbtab copied to tmp")
         -- the PC never configured the gadget; the dead-man's restore ends the helper
         os.execute("sh " .. W .. "/restore.sh koplugin-deadman")
-        T.chargeTick()
+        T.sessionTick()
         chk(not S.active and lastmsg():find("never connected", 1, true) ~= nil, "onetap ok: dead-man fired before plug-in: 'the PC never connected': " .. lastmsg())
         chk(rotation == 0, "onetap ok: rotation back to portrait")
     elseif case == "fail" then
