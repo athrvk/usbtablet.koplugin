@@ -22,6 +22,8 @@
  *              bytes written together with down (700,700); then 6 strokes
  *              down/up at (701..706,700), one frame per write, 30 ms apart
  *              (the round-5 review case: must resync, 6 strokes seen)
+ *   pen (round 10): Pen control frame, stroke, tap, a silent contact
+ *              (watchdog), a contact cut by the writer exiting
  *   tablet / mousepad (round 8, for --tap-click): a mode control frame,
  *              then tap, double tap, slide, tap + tap-drag (see the code)
  *   stray      3 stray bytes + down (800,800) in one write, then (810,800),
@@ -99,7 +101,7 @@ int main(int argc, char **argv)
 	size_t n, i;
 
 	if (argc != 3) {
-		fprintf(stderr, "usage: fifo_feed FIFO stroke|partial|garbage|die|stall|keepalive|zerots|stray|tablet|mousepad\n");
+		fprintf(stderr, "usage: fifo_feed FIFO stroke|partial|garbage|die|stall|keepalive|zerots|stray|tablet|mousepad|pen\n");
 		return 2;
 	}
 	sc = argv[2];
@@ -179,6 +181,22 @@ int main(int argc, char **argv)
 		send_frame(-1, 900, 900); ms(150);
 		for (i = 0; i <= 10; i++) { send_frame(34, 900 + 10 * (int)i, 900); ms(20); }
 		send_frame(-1, 1000, 900); ms(100);
+	} else if (!strcmp(sc, "pen")) {
+		/* round 10, for --tap-click: Pen control frame (m = 3), a stroke
+		 * (300,300)->(500,300) 20 ms apart and up; a quick tap at
+		 * (400,400); then a contact at (700,700) that goes silent for
+		 * 800 ms (the 500 ms watchdog must lift the pen); then a contact at
+		 * (900,900) and the writer exits mid-stroke (writer gone) */
+		n = rec(b, EV_MSC, MSC_RAW, (int32_t)(0x4B540000u | 3u));
+		n += rec(b + n, EV_SYN, SYN_REPORT, 0);
+		put(b, n); ms(30);
+		for (i = 0; i <= 10; i++) { send_frame(40, 300 + 20 * (int)i, 300); ms(20); }
+		send_frame(-1, 500, 300); ms(100);
+		send_frame(41, 400, 400); ms(40);
+		send_frame(-1, 400, 400); ms(100);
+		send_frame(42, 700, 700); ms(800);
+		send_frame(43, 900, 900); ms(30);
+		send_frame(43, 910, 900); ms(30);
 	} else {
 		fprintf(stderr, "unknown scenario %s\n", sc);
 		return 2;

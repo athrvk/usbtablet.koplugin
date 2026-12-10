@@ -31,8 +31,10 @@
  *                      --touch-range XMAX YMAX (default 1235 1647);
  *                      --tap-click: tap = click, sliding only moves,
  *                      double tap, tap-drag; Mousepad (relative, report ID
- *                      2, default) or Tablet (absolute, ID 1) picked by
- *                      the plugin's mode control record; --mouse-gain PCT
+ *                      2, default), Tablet (absolute, ID 1) or Pen (pen
+ *                      digitizer, ID 3, no tap logic: finger = pen tip)
+ *                      picked by the plugin's mode control record;
+ *                      --mouse-gain PCT
  *   Extra options: --swap-xy --invert-x --invert-y (touch-panel orientation)
  *                  --no-power (ignore --power; for tests)
  *                  --exit-if-gone NAME (restore when the process NAME that
@@ -223,13 +225,48 @@
  * drive the same system pointer. Button state is per device, so a button
  * pressed through one report ID is always released through the same ID.
  *
- * Alternative (step 13 of the plan): build with -DKUSBTAB_PEN to use a
- * Digitizer/Pen descriptor as report ID 1 instead. UNTESTED on any host.
+ * Report ID 3, pen digitizer ("Pen" mode, round 10), 8 bytes:
+ *   byte 0: report ID 3
+ *   byte 1: bit0 Tip Switch, bit1 Barrel Switch (always 0), bit2 In Range,
+ *           bits 3..7 = 0
+ *   byte 2-3: X 0..32767, byte 4-5: Y 0..32767 (little endian)
+ *   byte 6-7: Tip Pressure 0..1023: PEN_PRESSURE while the tip is down,
+ *             0 otherwise (the panel has no pressure; see PEN_PRESSURE)
+ * A Digitizer page / Pen application collection with a Stylus physical
+ * collection, carrying every usage Microsoft lists as mandatory for a
+ * Windows pen ("Required HID top-level collections": X, Y, Tip, In Range,
+ * Barrel Button) and the optional Tip Pressure. X/Y have logical, physical,
+ * unit and unit exponent: 0..32767 over 4.120 x 5.493 inch (1236 x 1648 px
+ * at 300 ppi), i.e. about 7950 / 5965 counts per inch (Windows wants
+ * >= 150). NO feature reports (no certification blob, no latency mode), so
+ * the host never asks us for one. Windows shows a "HID-compliant pen".
+ * The pen block comes LAST and sets every global item it uses (usage page,
+ * logical/physical min/max, unit, exponent, size, count), because globals
+ * carry over from the collections before it (e.g. Logical Minimum -32767
+ * from the relative mouse). The first two collections are byte for byte
+ * those of round 8 (checked by tests/ffs_parse_check.c).
  */
 #define REPORT_ID_ABS 1
 #define REPORT_ID_REL 2
+#define REPORT_ID_PEN 3
 #define REL_REPORT_LEN 6
+#define PEN_REPORT_LEN 8
 #define REPORT_MAX 8                     /* buffer size for any report    */
+
+/* pen report byte 1 */
+#define PEN_TIP     0x01
+#define PEN_BARREL  0x02                 /* declared (mandatory), never set */
+#define PEN_INRANGE 0x04
+/* Constant tip pressure while touching, of 0..1023. Windows reports
+ * pressure 0 for a pen without a pressure usage, and pressure-aware brushes
+ * (Krita, Photoshop, OneNote/Whiteboard pens) then draw their thinnest line
+ * or nothing. Half scale gives the brush its normal width and is what
+ * Microsoft asks of pressure-less tail-end erasers (50 % of max). */
+#define PEN_PRESSURE 512
+#define PEN_PRESSURE_MAX 1023
+/* physical size in 1/1000 inch: 1236 / 300 and 1648 / 300 inch */
+#define PEN_PHYS_X 4120
+#define PEN_PHYS_Y 5493
 
 /* the relative mouse collection, report ID 2 (both builds) */
 #define REL_MOUSE_COLLECTION \
@@ -261,7 +298,47 @@
 	0xC0,             /*   End Collection                              */ \
 	0xC0              /* End Collection                                */
 
-#ifndef KUSBTAB_PEN
+/* the pen digitizer collection, report ID 3 (round 10) */
+#define PEN_COLLECTION \
+	0x05, 0x0D,       /* Usage Page (Digitizer)                        */ \
+	0x09, 0x02,       /* Usage (Pen)                                   */ \
+	0xA1, 0x01,       /* Collection (Application)                      */ \
+	0x85, REPORT_ID_PEN, /* Report ID (3)                              */ \
+	0x09, 0x20,       /*   Usage (Stylus)                              */ \
+	0xA1, 0x00,       /*   Collection (Physical)                       */ \
+	0x09, 0x42,       /*     Usage (Tip Switch)        bit 0           */ \
+	0x09, 0x44,       /*     Usage (Barrel Switch)     bit 1           */ \
+	0x09, 0x32,       /*     Usage (In Range)          bit 2           */ \
+	0x15, 0x00,       /*     Logical Minimum (0)                       */ \
+	0x25, 0x01,       /*     Logical Maximum (1)                       */ \
+	0x75, 0x01,       /*     Report Size (1)                           */ \
+	0x95, 0x03,       /*     Report Count (3)                          */ \
+	0x81, 0x02,       /*     Input (Data,Var,Abs)                      */ \
+	0x95, 0x05,       /*     Report Count (5)                          */ \
+	0x81, 0x03,       /*     Input (Const,Var,Abs)  -> 5 padding bits  */ \
+	0x05, 0x01,       /*     Usage Page (Generic Desktop)              */ \
+	0x15, 0x00,       /*     Logical Minimum (0)                       */ \
+	0x26, 0xFF, 0x7F, /*     Logical Maximum (32767)                   */ \
+	0x35, 0x00,       /*     Physical Minimum (0)                      */ \
+	0x65, 0x13,       /*     Unit (English Linear: inch)               */ \
+	0x55, 0x0D,       /*     Unit Exponent (-3) -> 1/1000 inch         */ \
+	0x75, 0x10,       /*     Report Size (16)                          */ \
+	0x95, 0x01,       /*     Report Count (1)                          */ \
+	0x09, 0x30,       /*     Usage (X)                                 */ \
+	0x46, PEN_PHYS_X & 0xFF, PEN_PHYS_X >> 8, /* Physical Maximum (4120) */ \
+	0x81, 0x02,       /*     Input (Data,Var,Abs)   -> X               */ \
+	0x09, 0x31,       /*     Usage (Y)                                 */ \
+	0x46, PEN_PHYS_Y & 0xFF, PEN_PHYS_Y >> 8, /* Physical Maximum (5493) */ \
+	0x81, 0x02,       /*     Input (Data,Var,Abs)   -> Y               */ \
+	0x05, 0x0D,       /*     Usage Page (Digitizer)                    */ \
+	0x09, 0x30,       /*     Usage (Tip Pressure)                      */ \
+	0x26, PEN_PRESSURE_MAX & 0xFF, PEN_PRESSURE_MAX >> 8, /* Logical Max (1023) */ \
+	0x45, 0x00,       /*     Physical Maximum (0): no physical unit    */ \
+	0x65, 0x00,       /*     Unit (None)                               */ \
+	0x55, 0x00,       /*     Unit Exponent (0)                         */ \
+	0x81, 0x02,       /*     Input (Data,Var,Abs)   -> pressure        */ \
+	0xC0,             /*   End Collection                              */ \
+	0xC0              /* End Collection                                */
 
 static const uint8_t hid_report_desc[] = {
 	0x05, 0x01,       /* Usage Page (Generic Desktop)                  */
@@ -292,83 +369,37 @@ static const uint8_t hid_report_desc[] = {
 	0xC0,             /*   End Collection                              */
 	0xC0,             /* End Collection                                */
 	REL_MOUSE_COLLECTION,
+	PEN_COLLECTION,
 };
 #define REPORT_LEN 6      /* the absolute report (ID 1), ID byte included */
 
-#else  /* KUSBTAB_PEN: alternative, unused by default, UNTESTED */
-
-/*
- * Pen digitizer, report ID 1, 8 bytes (plus the relative mouse, ID 2):
- *   byte 0: report ID 1
- *   byte 1: bit0 Tip Switch, bit1 In Range, bits 2..7 = 0
- *   byte 2-3: X 0..32767, byte 4-5: Y 0..32767 (physical size given so
- *             Windows Ink can map it; 6.8" PW5 panel ~ 4.12 x 5.49 inch)
- *   byte 6-7: Tip Pressure 0..1023 (synthetic: 1023 while touching)
- */
-static const uint8_t hid_report_desc[] = {
-	0x05, 0x0D,       /* Usage Page (Digitizer)                        */
-	0x09, 0x02,       /* Usage (Pen)                                   */
-	0xA1, 0x01,       /* Collection (Application)                      */
-	0x85, REPORT_ID_ABS, /* Report ID (1)                              */
-	0x09, 0x20,       /*   Usage (Stylus)                              */
-	0xA1, 0x00,       /*   Collection (Physical)                       */
-	0x09, 0x42,       /*     Usage (Tip Switch)                        */
-	0x09, 0x32,       /*     Usage (In Range)                          */
-	0x15, 0x00,       /*     Logical Minimum (0)                       */
-	0x25, 0x01,       /*     Logical Maximum (1)                       */
-	0x75, 0x01,       /*     Report Size (1)                           */
-	0x95, 0x02,       /*     Report Count (2)                          */
-	0x81, 0x02,       /*     Input (Data,Var,Abs)                      */
-	0x75, 0x06,       /*     Report Size (6)                           */
-	0x95, 0x01,       /*     Report Count (1)                          */
-	0x81, 0x03,       /*     Input (Const,Var,Abs)  padding            */
-	0x05, 0x01,       /*     Usage Page (Generic Desktop)              */
-	0x26, 0xFF, 0x7F, /*     Logical Maximum (32767)                   */
-	0x75, 0x10,       /*     Report Size (16)                          */
-	0x95, 0x01,       /*     Report Count (1)                          */
-	0x65, 0x13,       /*     Unit (English Linear: inch)               */
-	0x55, 0x0E,       /*     Unit Exponent (-2)  -> 1/100 inch         */
-	0x35, 0x00,       /*     Physical Minimum (0)                      */
-	0x46, 0x9C, 0x01, /*     Physical Maximum (412)                    */
-	0x09, 0x30,       /*     Usage (X)                                 */
-	0x81, 0x02,       /*     Input (Data,Var,Abs)                      */
-	0x46, 0x25, 0x02, /*     Physical Maximum (549)                    */
-	0x09, 0x31,       /*     Usage (Y)                                 */
-	0x81, 0x02,       /*     Input (Data,Var,Abs)                      */
-	0x65, 0x00,       /*     Unit (None)                               */
-	0x55, 0x00,       /*     Unit Exponent (0)                         */
-	0x45, 0x00,       /*     Physical Maximum (0) = same as logical    */
-	0x05, 0x0D,       /*     Usage Page (Digitizer)                    */
-	0x09, 0x30,       /*     Usage (Tip Pressure)                      */
-	0x26, 0xFF, 0x03, /*     Logical Maximum (1023)                    */
-	0x81, 0x02,       /*     Input (Data,Var,Abs)                      */
-	0xC0,             /*   End Collection                              */
-	0xC0,             /* End Collection                                */
-	REL_MOUSE_COLLECTION,
-};
-#define REPORT_LEN 8      /* the absolute (pen) report, ID byte included */
-
-#endif
-
 /* Build one absolute input report (report ID 1) from the current state
- * (down = button 1 / tip). */
+ * (down = button 1). */
 static void make_report(uint8_t *r, int down, int x, int y)
 {
 	memset(r, 0, REPORT_LEN);
 	r[0] = REPORT_ID_ABS;
-#ifndef KUSBTAB_PEN
 	r[1] = down ? 0x01 : 0x00;
-#else
-	/* Tip only while touching; "in range" also only while touching (the
-	 * Kindle panel has no hover). */
-	r[1] = down ? 0x03 : 0x00;
-	r[6] = down ? 0xFF : 0x00;     /* pressure 1023 = 0x03FF */
-	r[7] = down ? 0x03 : 0x00;
-#endif
 	r[2] = (uint8_t)(x & 0xFF);
 	r[3] = (uint8_t)((x >> 8) & 0xFF);
 	r[4] = (uint8_t)(y & 0xFF);
 	r[5] = (uint8_t)((y >> 8) & 0xFF);
+}
+
+/* Build one pen report (report ID 3). flags: PEN_TIP / PEN_INRANGE;
+ * pressure is PEN_PRESSURE while the tip is down, else 0. */
+static void make_pen_report(uint8_t *r, int flags, int x, int y)
+{
+	int p = (flags & PEN_TIP) ? PEN_PRESSURE : 0;
+	memset(r, 0, REPORT_MAX);
+	r[0] = REPORT_ID_PEN;
+	r[1] = (uint8_t)(flags & (PEN_TIP | PEN_INRANGE));
+	r[2] = (uint8_t)(x & 0xFF);
+	r[3] = (uint8_t)((x >> 8) & 0xFF);
+	r[4] = (uint8_t)(y & 0xFF);
+	r[5] = (uint8_t)((y >> 8) & 0xFF);
+	r[6] = (uint8_t)(p & 0xFF);
+	r[7] = (uint8_t)((p >> 8) & 0xFF);
 }
 
 /* Clamp to the relative report range -32767..32767. */
@@ -391,8 +422,22 @@ static void make_rel_report(uint8_t *r, int btn, int dx, int dy)
 	r[5] = (uint8_t)(((unsigned)dy >> 8) & 0xFF);
 }
 
-static int report_len(const uint8_t *r) { return r[0] == REPORT_ID_REL ? REL_REPORT_LEN : REPORT_LEN; }
+static int report_len(const uint8_t *r)
+{
+	return r[0] == REPORT_ID_PEN ? PEN_REPORT_LEN : r[0] == REPORT_ID_REL ? REL_REPORT_LEN : REPORT_LEN;
+}
 static int report_btn(const uint8_t *r) { return r[1] & 1; }
+/* report ID of a built report: 1, 2 or 3 (anything else counts as 1) */
+static int report_id(const uint8_t *r)
+{
+	return r[0] == REPORT_ID_REL || r[0] == REPORT_ID_PEN ? r[0] : REPORT_ID_ABS;
+}
+/* the "button" state the host tracks per collection: button 1 for the
+ * mice, tip + in-range for the pen (an edge = a change of this value) */
+static int report_state(const uint8_t *r)
+{
+	return r[0] == REPORT_ID_PEN ? r[1] & (PEN_TIP | PEN_INRANGE) : r[1] & 1;
+}
 static int rel_dx(const uint8_t *r) { return (int16_t)(uint16_t)(r[2] | r[3] << 8); }
 static int rel_dy(const uint8_t *r) { return (int16_t)(uint16_t)(r[4] | r[5] << 8); }
 
@@ -582,8 +627,11 @@ static int dump_descriptors(void)
 	hexdump("example_report(down,x=0x1234,y=0x5678)", r, REPORT_LEN);
 	make_rel_report(r, 1, -2, 300);
 	hexdump("example_rel_report(down,dx=-2,dy=300)", r, REL_REPORT_LEN);
+	make_pen_report(r, PEN_INRANGE | PEN_TIP, 0x1234, 0x5678);
+	hexdump("example_pen_report(tip,inrange,x=0x1234,y=0x5678)", r, PEN_REPORT_LEN);
 	printf("report_len: %d\n", REPORT_LEN);
 	printf("rel_report_len: %d\n", REL_REPORT_LEN);
+	printf("pen_report_len: %d\n", PEN_REPORT_LEN);
 	printf("sizeof(struct usb_functionfs_event): %zu\n",
 	       sizeof(struct usb_functionfs_event));
 	printf("sizeof(struct input_event): %zu\n", sizeof(struct input_event));
@@ -788,7 +836,8 @@ static int touch_event(struct touch *t, const struct input_event *e)
  *   EV_MSC  MSC_TIMESTAMP (ignored)
  *   EV_MSC  MSC_RAW with value 0x4B54000m (FIFO_CTL_MAGIC | m): MODE CONTROL
  *           record (round 8). m = 1 Tablet (absolute), 2 Mousepad
- *           (relative); any other m = Mousepad. The plugin sends it as its
+ *           (relative), 3 Pen (digitizer, round 10); any other m =
+ *           Mousepad. Bits 8..15: Mousepad speed. The plugin sends it as its
  *           own frame (MSC_RAW record + SYN_REPORT, one write) right after
  *           it opens the FIFO. Applied at once (only with --tap-click; else
  *           accepted and ignored). A new writer starts in Mousepad
@@ -877,10 +926,12 @@ struct fifo_rx {
  * until it sends a control record, and to unknown mode values. */
 #define MODE_TABLET  1
 #define MODE_MOUSE   2
+#define MODE_PEN     3                   /* round 10 */
 #define MODE_DEFAULT MODE_MOUSE
 static int fifo_ctl_mode(int32_t v)
 {
-	return (v & 0xFF) == MODE_TABLET ? MODE_TABLET : MODE_MOUSE;
+	int m = v & 0xFF;
+	return m == MODE_TABLET || m == MODE_PEN ? m : MODE_MOUSE;
 }
 /* Bits 8..15 of the control value: Mousepad speed in steps of 10 %
  * (10 = 1x). Returns the gain in percent, 0 if the writer sent none. */
@@ -893,7 +944,10 @@ static int fifo_ctl_gain(int32_t v)
 }
 /* gain from the last control record; 0 = use --mouse-gain */
 static int fifo_gain;
-static const char *mode_name(int m) { return m == MODE_TABLET ? "tablet" : "mousepad"; }
+static const char *mode_name(int m)
+{
+	return m == MODE_TABLET ? "tablet" : m == MODE_PEN ? "pen" : "mousepad";
+}
 /* called for every control record and (with MODE_DEFAULT) when a writer
  * goes away; set by the normal run and the selftest */
 static void (*fifo_ctl_hook)(int mode);
@@ -1311,6 +1365,7 @@ static int fifo_timeout(const struct fifo_src *f, const struct touch *t,
 
 /* ======================================================================== */
 /* --tap-click: tap = click, sliding only moves; Tablet / Mousepad (round 8) */
+/* and Pen (round 10, no tap logic: see pen_frame)                          */
 /* ======================================================================== */
 /*
  * Without --tap-click a finger on the panel IS button 1 (legacy). With it,
@@ -1347,10 +1402,17 @@ struct tap_out {
 	void (*abs)(int btn, int hx, int hy, const char *why);   /* Tablet  */
 	void (*rel_btn)(int btn, const char *why);                /* Mousepad */
 	void (*rel_move)(int dx, int dy);                         /* Mousepad */
+	/* Pen (round 10): the new pen state; flags = PEN_TIP|PEN_INRANGE. A
+	 * change of flags is an edge (ordered), else a position update. */
+	void (*pen)(int flags, int hx, int hy, const char *why);
 };
 
 struct tap {
 	int rel;                     /* 1 = Mousepad (relative)              */
+	int pen;                     /* 1 = Pen (digitizer); rel is 0 then    */
+	int pflags;                  /* pen state as last output              */
+	int phx, phy;                /* pen position as last output           */
+	unsigned strokes;            /* pen strokes ended by a real lift      */
 	int gain;                    /* Mousepad gain, counts/raw unit x100   */
 	int state;                   /* TAP_*                                 */
 	int btn;                     /* button 1 as last output               */
@@ -1443,6 +1505,69 @@ static void tap_classify(struct tap *tp, const struct tap_out *o, int64_t now)
 }
 
 /*
+ * Pen mode (round 10): no tap logic at all. finger down = pen in range and
+ * tip down, slide = tip down moving, lift = tip up. Sequencing (Microsoft's
+ * pen rules: a report with the tip clear, and then one with in-range
+ * clear, carries the LAST position reported before):
+ *   new contact: IN RANGE (tip up) at the landing point, then TIP DOWN there
+ *   move:        TIP DOWN at the new position (position update, coalesced)
+ *   lift/abort:  TIP UP (in range) at the last tip-down position, then
+ *                OUT OF RANGE at the same position
+ * Every abort (watchdog, writer gone, garbage, stale partial, resync, mode
+ * change) runs the same lift, so the pen can never stay down or hovering.
+ */
+static void pen_lift(struct tap *tp, const struct tap_out *o, const char *why)
+{
+	if (tp->pflags & PEN_TIP) {
+		tp->pflags = PEN_INRANGE;
+		o->pen(PEN_INRANGE, tp->phx, tp->phy, why);
+		why = NULL;
+	}
+	if (tp->pflags & PEN_INRANGE) {
+		tp->pflags = 0;
+		o->pen(0, tp->phx, tp->phy, why ? why : "out of range");
+	}
+}
+
+static void pen_frame(struct tap *tp, const struct tap_out *o, int down, int hx, int hy,
+		      const char *abort_why)
+{
+	if (abort_why || !down) {
+		/* a normal lift frame that still moved: that position goes out
+		 * with the tip down first, so the stroke ends where the finger
+		 * left (aborts keep the last position reported) */
+		if (!abort_why && (tp->pflags & PEN_TIP) && (hx != tp->phx || hy != tp->phy)) {
+			tp->phx = hx; tp->phy = hy;
+			o->pen(tp->pflags, hx, hy, NULL);
+		}
+		if (tp->pflags) {
+			if (abort_why)
+				tp->aborts++;
+			else
+				tp->strokes++;
+		}
+		pen_lift(tp, o, abort_why ? abort_why : "lift: tip up");
+		tp->fdown = 0;
+		return;
+	}
+	if (!(tp->pflags & PEN_TIP)) {
+		if (!(tp->pflags & PEN_INRANGE)) {
+			tp->pflags = PEN_INRANGE;
+			tp->phx = hx; tp->phy = hy;
+			o->pen(PEN_INRANGE, hx, hy, "in range");
+		}
+		tp->pflags = PEN_INRANGE | PEN_TIP;
+		tp->phx = hx; tp->phy = hy;
+		o->pen(tp->pflags, hx, hy, "tip down");
+		return;
+	}
+	if (hx != tp->phx || hy != tp->phy) {
+		tp->phx = hx; tp->phy = hy;
+		o->pen(tp->pflags, hx, hy, NULL);
+	}
+}
+
+/*
  * One touch frame. down/rx/ry: finger state and raw position; hx/hy: the
  * scaled position; abort_why: non-NULL for a forced lift (never a click).
  */
@@ -1455,6 +1580,11 @@ static void tap_frame(struct tap *tp, const struct tap_out *o, int down, int rx,
 	tp->fdown = down;
 	tp->hx = hx;
 	tp->hy = hy;
+	if (tp->pen) {                       /* no tap logic in Pen mode */
+		tp->px = rx; tp->py = ry;
+		pen_frame(tp, o, down, hx, hy, abort_why);
+		return;
+	}
 	if (abort_why) {
 		tap_release(tp, o);
 		if (was || tp->btn)
@@ -1566,13 +1696,23 @@ static int tap_timeout(const struct tap *tp, int64_t now, int timeout)
 	return timeout;
 }
 
-/* switch Tablet/Mousepad: everything is released in the OLD mode first */
-static void tap_set_mode(struct tap *tp, const struct tap_out *o, int rel)
+/* switch Tablet/Mousepad/Pen: everything is released in the OLD mode first
+ * (a held button up, a click finished; the pen tip up, then out of range) */
+static void tap_set_pmode(struct tap *tp, const struct tap_out *o, int mode)
 {
-	if (tp->rel == rel)
+	int rel = mode == MODE_MOUSE, pen = mode == MODE_PEN;
+	if (tp->rel == rel && tp->pen == pen)
 		return;
 	tap_frame(tp, o, 0, tp->px, tp->py, tp->hx, tp->hy, 0, "mode change");
 	tp->rel = rel;
+	tp->pen = pen;
+}
+
+/* round-8 interface: Mousepad (rel = 1) or Tablet (rel = 0) */
+__attribute__((unused))
+static void tap_set_mode(struct tap *tp, const struct tap_out *o, int rel)
+{
+	tap_set_pmode(tp, o, rel ? MODE_MOUSE : MODE_TABLET);
 }
 
 /* ======================================================================== */
@@ -2034,14 +2174,32 @@ static void st_rel_move(int dx, int dy)
 	fflush(stdout);
 }
 
-static const struct tap_out st_out = { st_abs, st_rel_btn, st_rel_move };
+/* Pen: every state change ("pen TIP|HOVER|OUT") and every move ("pmove") */
+static void st_pen(int flags, int hx, int hy, const char *why)
+{
+	uint8_t r[REPORT_MAX];
+	char hb[3 * REPORT_MAX + 1];
+	static int last = -1;
+	make_pen_report(r, flags, hx, hy);
+	if (flags == last) {
+		printf("pmove hid(%5d,%5d) report %s\n", hx, hy, hexrep(hb, r));
+	} else {
+		printf("pen %-5s hid(%5d,%5d) report %s  t=%lld%s%s\n",
+		       (flags & PEN_TIP) ? "TIP" : flags ? "HOVER" : "OUT", hx, hy, hexrep(hb, r),
+		       (long long)(now_ms() - st_t0), why ? "  <- " : "", why ? why : "");
+		last = flags;
+	}
+	fflush(stdout);
+}
+
+static const struct tap_out st_out = { st_abs, st_rel_btn, st_rel_move, st_pen };
 
 static void st_set_mode(int m)
 {
 	printf("mode %s\n", mode_name(m));
 	fflush(stdout);
 	if (st_tap_on) {
-		tap_set_mode(&st_tap, &st_out, m == MODE_MOUSE);
+		tap_set_pmode(&st_tap, &st_out, m);
 		if (fifo_gain) {
 			st_tap.gain = fifo_gain;
 			printf("mouse speed %d%%\n", fifo_gain);
@@ -2127,8 +2285,10 @@ static int fifo_selftest(const char *path, int xmax, int ymax, int seconds, int 
 	fifo_remove(&f);
 	if (tap) {
 		tap_release(&st_tap, &st_out);
-		logmsg("SELFTEST tap-click: %u clicks (%u of them double-tap clicks), %u drags, %u aborts, %u mode records",
-		       st_tap.clicks, st_tap.dclicks, st_tap.drags, st_tap.aborts, f.rx.ctl);
+		if (st_tap.pen)
+			pen_lift(&st_tap, &st_out, "selftest end");
+		logmsg("SELFTEST tap-click: %u clicks (%u of them double-tap clicks), %u drags, %u aborts, %u mode records, %u pen strokes",
+		       st_tap.clicks, st_tap.dclicks, st_tap.drags, st_tap.aborts, f.rx.ctl, st_tap.strokes);
 	}
 	logmsg("SELFTEST FIFO done (%u resyncs, %u bytes discarded, dropped %u partial records, %u writer hangups, %u failed opens%s)",
 	       f.rx.bad, f.rx.discarded, f.rx.dropped, f.hangups, f.open_fails,
@@ -2333,7 +2493,7 @@ static void eq_pop(struct edgeq *q)
 }
 
 enum src_kind { SRC_EVENT, SRC_FIFO, SRC_SYNTH };
-enum { KIND_NONE, KIND_EDGE, KIND_ABS, KIND_REL };
+enum { KIND_NONE, KIND_EDGE, KIND_ABS, KIND_REL, KIND_PEN };
 
 struct app {
 	const char *ffs_dir, *input, *power, *restore;
@@ -2364,14 +2524,17 @@ struct app {
 	/* round 8 (--tap-click only; the legacy modes never use these) */
 	int tap_click;               /* --tap-click                           */
 	int mouse_gain;              /* --mouse-gain                          */
-	int mode;                    /* MODE_TABLET / MODE_MOUSE              */
+	int mode;                    /* MODE_TABLET / MODE_MOUSE / MODE_PEN   */
 	struct tap tap;              /* the gesture state machine             */
 	struct edgeq eq;             /* button edges, sent in order first     */
 	int rel_btn;                 /* relative mouse: current button        */
 	int64_t acc_dx, acc_dy;      /* relative motion not yet sent (summed) */
 	int rel_force;               /* send a relative report even if 0,0    */
-	int host_btn[3];             /* per report ID: button the host has
-				      * confirmed (last completed report)     */
+	int host_btn[4];             /* per report ID: report_state() the host
+				      * has confirmed (last completed report);
+				      * for the pen: tip + in-range bits      */
+	uint8_t pen_report[REPORT_MAX]; /* latest PEN state (also GET_REPORT 3) */
+	int pen_pending;             /* pen position changed, not yet sent    */
 	uint8_t inflight_kind;       /* where the in-flight report came from  */
 	int enabled;                 /* between ENABLE and DISABLE            */
 	int suspended;               /* between SUSPEND and RESUME            */
@@ -2554,18 +2717,37 @@ static void shutdown_and_restore(const char *reason, int exit_code)
 /* anything to send? (edges, the absolute slot, relative motion) */
 static int ep1_has_work(void)
 {
-	return A.eq.n > 0 || A.pending || A.rel_force || A.acc_dx || A.acc_dy;
+	return A.eq.n > 0 || A.pending || A.pen_pending || A.rel_force || A.acc_dx || A.acc_dy;
 }
 
 /* resend the current state of the active mode's collection (ENABLE,
- * RESUME): never an absolute report in Mousepad (it would move the
+ * RESUME): never an absolute report in Mousepad or Pen (it would move the
  * pointer to the last absolute position) */
 static void ep1_resend_current(void)
 {
 	if (A.mode == MODE_MOUSE)
 		A.rel_force = 1;
+	else if (A.mode == MODE_PEN)
+		A.pen_pending = 1;
 	else
 		A.pending = 1;
+}
+
+/* the edge queue was emptied (overflow): bring the host's pen to the latest
+ * state without skipping "tip up in range" before "out of range" */
+static void ep1_pen_overflow(void)
+{
+	int host = A.host_btn[REPORT_ID_PEN];
+	if (A.mode != MODE_PEN && report_state(A.pen_report) == host)
+		return;
+	if ((host & PEN_TIP) && !(A.pen_report[1] & PEN_TIP)) {
+		uint8_t r[REPORT_MAX];
+		const uint8_t *c = A.pen_report;
+		make_pen_report(r, PEN_INRANGE, c[2] | c[3] << 8, c[4] | c[5] << 8);
+		if (report_state(r) != report_state(c))
+			eq_push(&A.eq, r);           /* the queue is empty here */
+	}
+	A.pen_pending = 1;
 }
 
 /* the edge queue overflowed and was emptied: resend the latest state of
@@ -2580,6 +2762,7 @@ static void ep1_overflow(void)
 		A.pending = 1;
 	if (A.mode == MODE_MOUSE || A.rel_btn != A.host_btn[REPORT_ID_REL])
 		A.rel_force = 1;
+	ep1_pen_overflow();
 }
 
 /* pick the next report: queued edges first, then the absolute slot, then
@@ -2596,6 +2779,10 @@ static int ep1_next(uint8_t *out, int *dx, int *dy)
 		memcpy(out, A.report, REPORT_LEN);   /* newest state only */
 		return KIND_ABS;
 	}
+	if (A.pen_pending) {
+		memcpy(out, A.pen_report, REPORT_MAX); /* newest pen state only */
+		return KIND_PEN;
+	}
 	if (A.rel_force || A.acc_dx || A.acc_dy) {
 		*dx = rel_clamp(A.acc_dx);
 		*dy = rel_clamp(A.acc_dy);
@@ -2611,6 +2798,7 @@ static void ep1_consume(int kind, int dx, int dy)
 	switch (kind) {
 	case KIND_EDGE: eq_pop(&A.eq); break;
 	case KIND_ABS:  A.pending = 0; break;
+	case KIND_PEN:  A.pen_pending = 0; break;
 	case KIND_REL:  A.acc_dx -= dx; A.acc_dy -= dy; A.rel_force = 0; break;
 	}
 }
@@ -2656,11 +2844,11 @@ static void ep1_try_send(void)
 static void ep1_finished(long res)
 {
 	const uint8_t *r = A.inflight_buf;
-	int id = r[0] == REPORT_ID_REL ? REPORT_ID_REL : REPORT_ID_ABS;
+	int id = report_id(r);
 	A.inflight = 0;
 	if (res >= 0) {
 		A.holdoff_ms = 0;            /* the host takes reports again */
-		A.host_btn[id] = report_btn(r);
+		A.host_btn[id] = report_state(r);
 	}
 	if (res < 0 && res != -ESHUTDOWN && res != -ECONNRESET &&
 	    log_this(++A.ep1_errors))
@@ -2669,11 +2857,13 @@ static void ep1_finished(long res)
 	 * failed. It might be the final "finger up": send the latest
 	 * state again, otherwise the PC's button could stay pressed. */
 	if (ep1_needs_resend(res, A.enabled)) {
-		if (A.tap_click && report_btn(r) != A.host_btn[id]) {
+		int requeued = 0;
+		if (A.tap_click && report_state(r) != A.host_btn[id]) {
 			/* a button edge the host never got: it goes out again
 			 * BEFORE anything newer (order of press/release kept) */
 			if (!eq_push_front(&A.eq, r))
 				ep1_overflow();
+			requeued = 1;
 		} else if (id == REPORT_ID_REL) {
 			/* motion only: add it back to the sum (never lost) */
 			A.acc_dx += rel_dx(r);
@@ -2681,6 +2871,11 @@ static void ep1_finished(long res)
 		}
 		if (id == REPORT_ID_ABS && (!A.tap_click || A.mode == MODE_TABLET))
 			A.pending = 1;
+		/* a cancelled pen move: the latest pen state goes out again (a
+		 * requeued pen edge already brings the host up to date in order;
+		 * the queue behind it holds every later edge) */
+		if (id == REPORT_ID_PEN && A.mode == MODE_PEN && !requeued)
+			A.pen_pending = 1;
 		/* Wait before resubmitting, 50 ms doubling up to 1 s
 		 * (ep1_holdoff_next): a host that does not poll, while
 		 * new input keeps coming, then costs a cancel + mtu3
@@ -2836,6 +3031,8 @@ static void handle_setup(const struct usb_ctrlrequest *s)
 					uint8_t rr[REPORT_MAX];
 					make_rel_report(rr, A.rel_btn, 0, 0);
 					ep0_reply(rr, REL_REPORT_LEN < len ? REL_REPORT_LEN : len);
+				} else if ((value & 0xFF) == REPORT_ID_PEN) {
+					ep0_reply(A.pen_report, PEN_REPORT_LEN < len ? PEN_REPORT_LEN : len);
 				} else {
 					ep0_reply(A.report, REPORT_LEN < len ? REPORT_LEN : len);
 				}
@@ -2930,6 +3127,7 @@ static void handle_ep0(void)
 			A.eq.n = 0;
 			A.eq.head = 0;
 			A.host_btn[REPORT_ID_ABS] = A.host_btn[REPORT_ID_REL] = 0;
+			A.host_btn[REPORT_ID_PEN] = 0;
 			if (A.tap_click)
 				ep1_resend_current();
 			else
@@ -2957,6 +3155,9 @@ static void handle_ep0(void)
 			if (A.tap_click && A.mode == MODE_MOUSE) {
 				if (!A.inflight)    /* a zero-motion report */
 					A.rel_force = 1;
+			} else if (A.tap_click && A.mode == MODE_PEN) {
+				A.pen_pending = ep1_resume_pending(A.pen_pending, A.inflight,
+					A.inflight && memcmp(A.inflight_buf, A.pen_report, PEN_REPORT_LEN) == 0);
 			} else {
 				A.pending = ep1_resume_pending(A.pending, A.inflight,
 					A.inflight && memcmp(A.inflight_buf, A.report, REPORT_LEN) == 0);
@@ -3058,7 +3259,35 @@ static void run_rel_move(int dx, int dy)
 	if (A.acc_dy + dy < 1000000 && A.acc_dy + dy > -1000000) A.acc_dy += dy;
 }
 
-static const struct tap_out run_out = { run_abs, run_rel_btn, run_rel_move };
+/* --tap-click output, Pen (round 10): a change of tip/in-range goes to the
+ * ordered queue, preceded by a not yet sent position (so the tip comes up
+ * where the host last saw it down); positions go to the latest-state slot */
+static void run_pen(int flags, int hx, int hy, const char *why)
+{
+	static unsigned pen_logs;
+	uint8_t r[REPORT_MAX];
+	make_pen_report(r, flags, hx, hy);
+	/* "in range"/"out of range" are not logged; tip down and lift are
+	 * rate limited (log_this); aborts (watchdog, writer gone, ...) always */
+	if (why && strcmp(why, "in range") && strcmp(why, "out of range")) {
+		int normal = !strcmp(why, "tip down") || !strcmp(why, "lift: tip up");
+		if (!normal || log_this(++pen_logs))
+			logmsg("pen: %s at hid(%d,%d)", why, hx, hy);
+	}
+	if (report_state(r) != report_state(A.pen_report)) {
+		if (A.pen_pending && !eq_push(&A.eq, A.pen_report))
+			ep1_overflow();
+		A.pen_pending = 0;
+		memcpy(A.pen_report, r, REPORT_MAX);
+		if (!eq_push(&A.eq, r))
+			ep1_overflow();
+	} else if (memcmp(r, A.pen_report, PEN_REPORT_LEN) != 0) {
+		memcpy(A.pen_report, r, REPORT_MAX);
+		A.pen_pending = 1;
+	}
+}
+
+static const struct tap_out run_out = { run_abs, run_rel_btn, run_rel_move, run_pen };
 
 /* FIFO mode control record (and MODE_DEFAULT when a writer goes away) */
 static void run_set_mode(int m)
@@ -3067,8 +3296,9 @@ static void run_set_mode(int m)
 		return;
 	if (m != A.mode)
 		logmsg("mode: %s -> %s (%s)", mode_name(A.mode), mode_name(m),
-		       m == MODE_MOUSE ? "relative, report ID 2" : "absolute, report ID 1");
-	tap_set_mode(&A.tap, &run_out, m == MODE_MOUSE);
+		       m == MODE_MOUSE ? "relative, report ID 2" :
+		       m == MODE_PEN ? "pen digitizer, report ID 3" : "absolute, report ID 1");
+	tap_set_pmode(&A.tap, &run_out, m);
 	A.mode = m;
 	if (A.tap.gain != (fifo_gain ? fifo_gain : A.mouse_gain)) {
 		A.tap.gain = fifo_gain ? fifo_gain : A.mouse_gain;
@@ -3157,6 +3387,7 @@ static int run(void)
 	A.ep0 = A.ep1 = A.efd = A.power_fd = -1;
 	A.t.fd = -1;
 	A.protocol = 1;                  /* report protocol */
+	make_pen_report(A.pen_report, 0, 0, 0);   /* pen out of range */
 	A.t_start = now_ms();
 	setup_signals();
 	write_pidfile();

@@ -1,11 +1,13 @@
-# usbtablet.koplugin: use your Kindle as a USB touchpad or drawing tablet
+# usbtablet.koplugin: use your Kindle as a USB touchpad, drawing tablet or pen
 
-A [KOReader](https://github.com/koreader/koreader) plugin and a small helper that turn a **jailbroken Kindle** into a **USB HID touchpad / drawing tablet** for your PC. Plug in the cable and Windows sees an ordinary mouse. **No driver or app is needed on the computer.**
+A [KOReader](https://github.com/koreader/koreader) plugin and a small helper that turn a **jailbroken Kindle** into a **USB touchpad, drawing tablet or pen** for your PC. Tap once on the Kindle, plug in the cable, and Windows sees a standard USB device. **No driver or app is needed on the computer.**
 
 > **Experimental. Read the warnings first.** This swaps the Kindle's USB gadget at runtime. It has been tried on exactly one device. A mistake can reboot your Kindle.
 
 ## Features
 
+- **One-tap start** from the Kindle menu. No terminal or PC commands.
+- **Pen mode:** Windows sees a pen (Windows Ink), so you can draw and handwrite. No pressure sensitivity.
 - **Mousepad mode:** slide to move the cursor, like a laptop touchpad.
 - **Tablet mode:** the Kindle's screen maps to your whole PC screen.
 - **Mousepad speed** setting (0.5x to 3x) in the menu. The Kindle adds no acceleration of its own; your PC's pointer settings apply.
@@ -24,7 +26,7 @@ A [KOReader](https://github.com/koreader/koreader) plugin and a small helper tha
 | KOReader | v2026.07.1 (kindlehf) |
 | Host | Windows 11 |
 
-Verified on hardware: USB detection, cursor control from real touches in Mousepad and Tablet modes, tap to click in Mousepad mode, the charge limit pausing at 80% over USB, a session lasting past 10 minutes, and automatic restore on unplug and on the power button.
+Verified on hardware: one-tap start, Pen mode, USB detection, cursor control from real touches in Mousepad and Tablet modes, tap to click in Mousepad mode, the charge limit pausing at 80% over USB, a session lasting past 10 minutes, and automatic restore on unplug and on the power button.
 
 **Not yet verified on hardware:** the Mousepad speed setting, charging resuming at 40%, and tap to click in Tablet mode (tested on a PC only). macOS and Linux hosts are untested.
 
@@ -32,8 +34,8 @@ Other Kindle models will probably need changes: the scripts expect the `mtu3` US
 
 ## Warnings
 
-- You need a jailbroken Kindle with KOReader and root SSH. Use at your own risk.
-- Keep the **cable unplugged** during setup.
+- You need a jailbroken Kindle with KOReader. Use at your own risk.
+- Keep the **cable unplugged** until the Kindle asks you to plug it in.
 - Keep the battery **at 40% or more**.
 - Never `rmmod usb_f_fs` after a session. Reboot instead.
 - If the Kindle misbehaves, hold the power button for about 40 seconds. A reboot restores stock USB.
@@ -41,42 +43,16 @@ Other Kindle models will probably need changes: the scripts expect the `mtu3` US
 ## Install
 
 1. Download `usbtablet.koplugin.zip` from the [latest release](../../releases/latest) and unzip it.
-2. Copy the `usbtablet.koplugin` folder to `koreader/plugins/` on the Kindle.
+2. Copy the whole `usbtablet.koplugin` folder, including `helper/`, to `koreader/plugins/` on the Kindle.
 3. Restart KOReader.
-
-A KOReader plugin store can install the plugin too, but you still need the helper files below on your computer.
 
 ## Use
 
-Turn on KOReader's **SSH server** and **Keep alive**. From the unzipped folder on your computer, copy the helper to the Kindle's `/tmp` (replace `KINDLE_IP`; KOReader's SSH server uses port 2222):
-
-```sh
-cd usbtablet.koplugin/helper
-for f in kusbtab setup.sh restore.sh; do ssh -p 2222 root@KINDLE_IP "cat > /tmp/$f" < $f; done
-ssh -p 2222 root@KINDLE_IP "chmod +x /tmp/kusbtab; sh /tmp/setup.sh preflight"
-```
-
-If preflight passes, run these **one at a time** on the Kindle, checking each succeeds:
-
-```sh
-sh /tmp/setup.sh deadman       # safety timer: restores stock USB after 10 minutes unless a session is running
-sh /tmp/setup.sh configfs
-sh /tmp/setup.sh ffsmod
-sh /tmp/setup.sh stockout
-sh /tmp/setup.sh gadget
-sh /tmp/setup.sh helper fifo
-sh /tmp/setup.sh bind
-```
-
-Then:
-
-1. Plug the Kindle into your computer.
-2. In KOReader open **Tools → USB tablet mode** and pick **Mousepad** or **Tablet**.
+1. With the cable **unplugged**, open **Tools → USB tablet mode** and tap **Start: Mousepad**, **Start: Tablet** or **Start: Pen**.
+2. Wait until the Kindle says to plug in the USB cable, then plug it into your computer.
 3. When done, tap **EXIT** and unplug.
 
-The plugin keeps resetting the safety timer while a session is running and connected, so you are not cut off. If KOReader hangs or the connection drops, it restores stock USB within 10 minutes. `/tmp` is cleared on reboot, so copy the files again afterwards.
-
-To undo everything at any point: `sh /tmp/restore.sh`.
+If setup fails, or you cancel it, the Kindle restores normal USB by itself. A safety timer also restores it within 10 minutes if KOReader hangs or the connection drops. The setup scripts can still be run by hand over SSH; see the comments at the top of `helper/setup.sh`.
 
 ## Charge limit
 
@@ -85,7 +61,7 @@ Toggle **Charge limit (USB only)** in the **USB tablet mode** menu. It only acts
 ## How it works
 
 ```
-finger → KOReader plugin → /tmp/kusbtab.fifo → kusbtab → USB FunctionFS → your PC (HID mouse)
+finger → KOReader plugin → /tmp/kusbtab.fifo → kusbtab → USB FunctionFS → your PC (USB HID mouse or pen)
 ```
 
 KOReader holds an exclusive grab on the touchscreen, so the plugin forwards touches through a FIFO. `kusbtab` is a userspace HID device built on the Kindle's stock FunctionFS module, so no custom kernel module is needed.
@@ -99,6 +75,7 @@ cd helper
 make            # static ARM binary: build/kusbtab
 make check      # unit tests
 make fifotest   # touch pipe tests
+make plugin     # copy the new binary into helper/ with its checksums
 bash tests/charge_test.sh .   # charge limit and safety timer
 ```
 
@@ -108,7 +85,7 @@ Reboot the Kindle, then delete `koreader/plugins/usbtablet.koplugin`.
 
 ## Keywords
 
-Kindle as drawing tablet, Kindle USB touchpad, Kindle as mouse, e-ink graphics tablet, Kindle Paperwhite jailbreak, KOReader plugin, USB HID gadget, FunctionFS.
+Kindle as drawing tablet, Kindle as pen tablet, Kindle USB touchpad, Kindle as mouse, e-ink graphics tablet, Kindle Paperwhite jailbreak, KOReader plugin, USB HID gadget, FunctionFS.
 
 ## License
 

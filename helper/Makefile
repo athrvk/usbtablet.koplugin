@@ -5,10 +5,11 @@
 #   make check      -> runs --dump-descriptors, the descriptor parse checker
 #                      and the logic unit test (tests/logic_check.c) on the PC
 #   make asan       -> the same PC programs built with ASan + UBSan, and run
-#   make pen        -> build/kusbtab-pen (alternative pen descriptor, UNTESTED)
 #   make synthtest  -> native and qemu-arm `--synthetic --selftest` (3 s each)
 #   make fifotest   -> FIFO integration test (tests/fifo_test.sh, test writer
 #                      tests/fifo_feed.c) with the native and the ASan build
+#   make plugin     -> copy build/kusbtab here and write helper.sha256 (the
+#                      files one-tap start installs from the Kindle)
 #   make clean
 #
 # Float ABI: the request was -mfloat-abi=soft, but this toolchain
@@ -34,12 +35,6 @@ build/kusbtab: kusbtab.c | build
 	$(CROSS)gcc $(ARMFLAGS) $(WARN) -o $@ kusbtab.c
 	$(CROSS)strip $@
 	file $@
-
-build/kusbtab-pen: kusbtab.c | build
-	$(CROSS)gcc $(ARMFLAGS) $(WARN) -DKUSBTAB_PEN -o $@ kusbtab.c
-	$(CROSS)strip $@
-
-pen: build/kusbtab-pen
 
 build/kusbtab-native: kusbtab.c | build
 	gcc -O2 $(WARN) -o $@ kusbtab.c
@@ -82,7 +77,15 @@ fifotest: build/kusbtab-native build/fifo_feed asan
 	bash tests/fifo_test.sh ./build/kusbtab-native ./build/fifo_feed
 	bash tests/fifo_test.sh ./build/kusbtab-asan ./build/fifo_feed
 
+
+# Prebuilt helper files for one-tap start (run `make` first).
+plugin:
+	test -f build/kusbtab
+	cp build/kusbtab .
+	sha256sum kusbtab setup.sh restore.sh > helper.sha256
+	cat helper.sha256
+
 clean:
 	rm -rf build
 
-.PHONY: all native check pen clean logic asan synthtest fifotest
+.PHONY: all native check clean logic asan synthtest fifotest plugin

@@ -78,6 +78,8 @@ package.preload["libs/libkoreader-lfs"] = function()
     return {
         attributes = function(p, what) assert(what == "mode"); return mode(p, true) end,
         symlinkattributes = function(p, what) assert(what == "mode"); return mode(p, false) end,
+        currentdir = function() local h = io.popen("pwd"); local d = h:read("*l"); h:close(); return d end,
+        mkdir = function(p) return os.execute("mkdir '" .. p .. "' 2>/dev/null") == 0 or nil end,
         dir = function(p)
             if not t("-d", p) then error("cannot open " .. p) end
             local names = {}
@@ -153,6 +155,7 @@ function UI:close(w)
         end
     end
 end
+function UI:setDirty() end
 function UI:broadcast(name)
     for i = #self.stack, 1, -1 do
         local w = self.stack[i]
@@ -187,7 +190,7 @@ local WidgetContainer = class()
 package.preload["ui/widget/container/widgetcontainer"] = function() return WidgetContainer end
 for _, m in ipairs({ "ui/widget/container/centercontainer", "ui/widget/container/framecontainer",
                      "ui/widget/textboxwidget", "ui/widget/textwidget", "ui/widget/verticalgroup",
-                     "ui/widget/verticalspan" }) do
+                     "ui/widget/verticalspan", "ui/widget/container/inputcontainer" }) do
     package.preload[m] = function() return class() end
 end
 package.preload["ui/widget/infomessage"] = function()
@@ -196,6 +199,7 @@ package.preload["ui/widget/infomessage"] = function()
     function c:new(o) table.insert(UI.messages, o.text); o.is_info = true; return new(self, o) end
     return c
 end
+package.preload["ui/gesturerange"] = function() return { new = function(_, o) return o end } end
 package.preload["ffi/blitbuffer"] = function() return { COLOR_WHITE = 0, COLOR_LIGHT_GRAY = 1, COLOR_BLACK = 2 } end
 package.preload["ui/font"] = function() return { getFace = function() return {} end } end
 package.preload["ui/geometry"] = function() return { new = function(_, o) return o end } end
@@ -215,6 +219,10 @@ CFG.sys = W .. "/sys"
 CFG.pidfile = W .. "/kusbtab.pid"
 CFG.restore_lock = W .. "/kusbtab.restore.lock"
 CFG.charge_marker = W .. "/usbtablet.charge_paused"
+-- one-tap start (round 10): no helper/ folder unless the onetap scenario makes one
+CFG.helper_dir = W .. "/no_helper"
+CFG.tmp = W
+CFG.gadget_dir = W .. "/gadget"
 
 -- two instances, like the reader and the file manager
 local menu_items = {}
@@ -253,9 +261,11 @@ local function restore_runs()
     local f = io.open(W .. "/restore.marker"); if not f then return 0 end
     local n = 0; for l in f:lines() do if l:find("^ran koplugin") then n = n + 1 end end; f:close(); return n
 end
--- round 8: the menu entry is a submenu: [1] Start: Mousepad, [2] Start: Tablet
+-- round 8: the menu entry is a submenu: [1] Start: Mousepad, [2] Start: Tablet,
+-- round 10: [3] Start: Pen, [4] charge limit, [5] Mousepad speed
 local function start_tablet(mode)
-    menu_items.usb_tablet.sub_item_table[mode == "tablet" and 2 or 1].callback()
+    local idx = { tablet = 2, pen = 3 }
+    menu_items.usb_tablet.sub_item_table[idx[mode] or 1].callback()
     run_for(5)   -- the nextTick (and start()'s own)
     run_for(5)
     return S.active
@@ -274,10 +284,12 @@ if SCEN == "main" then
     chk(menu_items.usb_tablet ~= nil and menu_items.usb_tablet.text == "USB tablet mode", "menu entry 'USB tablet mode' registered")
     local sub = menu_items.usb_tablet.sub_item_table
     chk(menu_items.usb_tablet.sorting_hint == "tools", "menu entry at the root of the Tools tab (sorting_hint 'tools')")
-    chk(type(sub) == "table" and #sub == 4 and sub[1].text == "Start: Mousepad" and sub[2].text == "Start: Tablet"
-        and type(sub[1].callback) == "function" and type(sub[2].callback) == "function"
-        and sub[1].checked_func == nil and sub[2].checked_func == nil,
-        "submenu: Start: Mousepad, Start: Tablet (no checked_func: the menu closes before start)")
+    chk(type(sub) == "table" and #sub == 5 and sub[1].text == "Start: Mousepad" and sub[2].text == "Start: Tablet"
+        and sub[3].text == "Start: Pen"
+        and type(sub[1].callback) == "function" and type(sub[2].callback) == "function" and type(sub[3].callback) == "function"
+        and sub[1].checked_func == nil and sub[2].checked_func == nil and sub[3].checked_func == nil
+        and sub[3].separator == true and not sub[2].separator,
+        "submenu: Start: Mousepad, Start: Tablet, Start: Pen (no checked_func: the menu closes before start; separator after Pen)")
 
     -- rotation refused
     rotation = 1
@@ -529,6 +541,18 @@ if SCEN == "modes" then
     chk(S.mode == "tablet" and screen_title() == "USB tablet: Tablet mode", "modes: screen says Tablet (" .. tostring(screen_title()) .. ")")
     feed(down(0, 900, 900)); run_for(60); feed(up(0)); run_for(150)                   -- tap
     T.stop("close"); run_for(400)
+    -- round 10: Pen
+    chk(start_tablet("pen"), "modes: Start: Pen -> active")
+    chk(S.mode == "pen" and screen_title() == "USB tablet: Pen mode", "modes: screen says Pen (" .. tostring(screen_title()) .. ")")
+    local body = (function() local ok, t = pcall(function() return S.widget[1][1][2][1][3].text end); return ok and t or "" end)()
+    chk(body:find("pen", 1, true) ~= nil and body:find("Tap = click", 1, true) == nil,
+        "modes: Pen screen text explains the pen (no 'Tap = click')")
+    feed(down(0, 400, 500)); run_for(30)                                              -- stroke
+    for i = 1, 5 do feed(move(0, 400 + 30 * i, 500 + 10 * i)); run_for(20) end
+    feed(up(0)); run_for(100)
+    feed(down(0, 700, 800)); run_for(60); feed(up(0)); run_for(100)                   -- quick tap
+    feed(down(0, 1000, 1200)); run_for(100)                                           -- stop while down
+    T.stop("close"); run_for(400)
     T.start(); run_for(5)
     chk(S.active and S.mode == "mousepad", "modes: start() without a mode -> Mousepad")
     T.stop("close"); run_for(300)
@@ -558,7 +582,8 @@ if SCEN == "refuse" then
     run_for(5)
     local msg = UI.messages[#UI.messages] or ""
     chk(not ok and S.fd == nil and handler_is_stock() and #UI.stack == 0, "refuse(" .. what .. "): not started")
-    local expect = ({ nofifo = "helper not running", noreader = "helper not running",
+    -- round 10: no running helper means one-tap setup, refused here (no helper/ folder)
+    local expect = ({ nofifo = "helper files are missing", noreader = "helper files are missing",
                       regular = "not a FIFO", symlink = "not a FIFO" })[what]
     chk(msg:find(expect, 1, true) ~= nil, "refuse(" .. what .. "): message: " .. msg)
     chk(restore_runs() == 0, "refuse(" .. what .. "): restore.sh not run")
@@ -638,13 +663,25 @@ if SCEN == "charge" then
     chk(want(true, nil, true, false, true) == false, "want: capacity unreadable: charge")
 
     -- 2. menu toggle, default ON
-    local item = menu_items.usb_tablet.sub_item_table[3]
+    local item = menu_items.usb_tablet.sub_item_table[4]
+    chk(item and item.text == "Charge limit: 80–40 % (USB)" and type(item.help_text) == "string"
+        and item.help_text:find("80 %", 1, true) and item.help_text:find("40 %", 1, true),
+        "menu: short charge-limit label (round 10), details in help_text: " .. tostring(item and item.text))
+    do  -- every label fits one TouchMenu line (the old 53-char one was cut off)
+        local longest = 0
+        for _, it in ipairs(menu_items.usb_tablet.sub_item_table) do
+            local t = it.text or (it.text_func and it.text_func()) or ""
+            local n = select(2, t:gsub("[^\128-\191]", ""))   -- UTF-8 characters
+            if n > longest then longest = n end
+        end
+        chk(longest <= 28, "menu: every submenu label <= 28 characters (longest " .. longest .. ")")
+    end
     chk(item and item.checked_func() == true and item.keep_menu_open == true, "menu: charge limit item, ON by default")
     item.callback()
     chk(item.checked_func() == false and G_reader_settings.data.usbtablet_charge_limit == false, "menu: toggled OFF, saved")
     item.callback()
     chk(item.checked_func() == true and G_reader_settings.data.usbtablet_charge_limit == true, "menu: toggled ON again")
-    local sp = menu_items.usb_tablet.sub_item_table[4]
+    local sp = menu_items.usb_tablet.sub_item_table[5]
     chk(sp and sp.text_func() == "Mousepad speed: 1x" and sp.sub_item_table[2].checked_func(), "menu: mouse speed 1x by default")
     sp.sub_item_table[4].callback()
     chk(G_reader_settings.data.usbtablet_mouse_speed == 200 and sp.sub_item_table[4].checked_func(), "menu: speed 2x saved")
@@ -803,6 +840,122 @@ if SCEN == "charge" then
     chk(get(SW) == "0", "next start, no marker: a 0 that is not ours is left alone")
     put(SW, "1")
     io.open = raw_open
+end
+
+-- round 10: one-tap start. The shell script makes W/plug_helper (fake
+-- setup.sh/restore.sh that log to W/calls.log, kusbtab = the native build,
+-- helper.sha256) and a fake sysfs; OT_* env vars steer the fake setup.sh.
+if SCEN == "onetap" then
+    local case = arg[4]
+    -- OT_REL: a relative helper dir, as KOReader dofile()s plugins by a relative path (cwd = W)
+    CFG.helper_dir = os.getenv("OT_REL") and "plug_helper" or (W .. "/plug_helper")
+    CFG.input_prefix = W .. "/fakeinput/"
+    CFG.stage_timeout_s = tonumber(os.getenv("OT_TIMEOUT") or "") or CFG.stage_timeout_s
+    CFG.cancel_wait_s = 20
+    local function calls()
+        local t = {}
+        local f = io.open(W .. "/calls.log")
+        if f then for l in f:lines() do t[#t + 1] = l end f:close() end
+        return t
+    end
+    local function has(pat) for _, l in ipairs(calls()) do if l:find(pat) then return true end end return false end
+    local function wait(cond, s)
+        local t0 = mono_s()
+        while not cond() and mono_s() - t0 < s do run_for(100) end
+        return cond()
+    end
+    local function lastmsg() run_for(5); return UI.messages[#UI.messages] or "" end
+    -- KOReader-like leaked fds: a fake input device and a control file (no O_CLOEXEC)
+    local lk = C.open(W .. "/fakeinput/event1", 0)
+    local ctl = C.open(W .. "/notinput", 0)
+    assert(lk >= 0 and ctl >= 0)
+    local nmsg = #UI.messages
+
+    if case == "ok" then
+        local started = start_tablet("pen")
+        chk(not started and S.setup ~= nil and S.setup.screen ~= nil, "onetap ok: no helper -> setup started, progress screen shown")
+        menu_items.usb_tablet.sub_item_table[2].callback(); run_for(10)
+        chk(S.setup and S.setup.mode == "pen", "onetap ok: a second tap during setup is ignored")
+        chk(wait(function() return S.active end, 60), "onetap ok: session active after all stages")
+        chk(S.mode == "pen" and S.setup == nil, "onetap ok: Pen session, setup finished")
+        local body = (pcall(function() return S.widget[1][1][2][1][3].text end)) and S.widget[1][1][2][1][3].text or ""
+        chk(body:find("plug the USB cable", 1, true) ~= nil, "onetap ok: screen says to plug in the cable now")
+        chk(os.execute("cmp -s " .. W .. "/kusbtab " .. W .. "/plug_helper/kusbtab") == 0 or
+            os.execute("cmp -s " .. W .. "/kusbtab " .. W .. "/plug_helper/kusbtab") == true, "onetap ok: kusbtab copied to tmp")
+        -- the PC never configured the gadget; the dead-man's restore ends the helper
+        os.execute("sh " .. W .. "/restore.sh koplugin-deadman")
+        T.chargeTick()
+        chk(not S.active and lastmsg():find("never connected", 1, true) ~= nil, "onetap ok: dead-man fired before plug-in: 'the PC never connected': " .. lastmsg())
+    elseif case == "fail" then
+        start_tablet("mousepad")
+        chk(wait(function() return S.setup == nil end, 60), "onetap fail(" .. tostring(os.getenv("OT_FAIL")) .. "): setup ended")
+        local m = lastmsg()
+        chk(not S.active and S.fd == nil and handler_is_stock(), "onetap fail: no session")
+        local want = os.getenv("OT_WANT") or "fake failure"
+        chk(m:find(want, 1, true) ~= nil, "onetap fail: message has '" .. want .. "': " .. m)
+        if os.getenv("OT_NORESTORE") then
+            chk(not has("^restore"), "onetap fail: nothing to restore (no restore.sh was put in place)")
+        else
+            chk(wait(function() return has("^restore koplugin$") end, 10), "onetap fail: restore.sh ran")
+        end
+    elseif case == "cable" then
+        local started = start_tablet("tablet")
+        chk(not started and S.setup == nil, "onetap cable: nothing started")
+        chk(lastmsg():find("Unplug the cable, then tap again", 1, true) ~= nil, "onetap cable: message: " .. lastmsg())
+        run_for(300)
+        chk(#calls() == 0 and io.open(W .. "/setup.sh") == nil, "onetap cable: no stage run, nothing copied")
+    elseif case == "cancel" or case == "suspend" then
+        start_tablet("tablet")
+        chk(wait(function() return has("^setup configfs$") end, 30), "onetap " .. case .. ": configfs stage running")
+        if case == "cancel" then S.setup.screen:onTapCancel() else inst_reader:onSuspend() end
+        chk(S.setup == nil and not S.active, "onetap " .. case .. ": setup ended at once")
+        if case == "cancel" then
+            chk(lastmsg():find("cancelled", 1, true) ~= nil, "onetap cancel: message: " .. lastmsg())
+        end
+        chk(wait(function() return has("^restore koplugin%-cancel$") end, 25), "onetap " .. case .. ": restore.sh ran")
+    elseif case == "timeout" then
+        start_tablet("tablet")
+        chk(wait(function() return S.setup == nil end, 30), "onetap timeout: setup ended")
+        chk(lastmsg():find("did not finish", 1, true) ~= nil, "onetap timeout: message: " .. lastmsg())
+        chk(wait(function() return has("^restore koplugin%-cancel$") end, 15), "onetap timeout: restore.sh ran")
+    elseif case == "recancel" then
+        -- cancel, then Start again at once: the new run must wait for the
+        -- old waiter (and its restore) before anything of its own
+        start_tablet("tablet")
+        chk(wait(function() return has("^setup configfs$") end, 30), "onetap recancel: configfs stage running")
+        S.setup.screen:onTapCancel()
+        chk(S.setup == nil, "onetap recancel: cancelled")
+        start_tablet("pen")
+        chk(S.setup ~= nil, "onetap recancel: second Start right away begins a new setup")
+        chk(S.setup.steps[2] and S.setup.steps[2].label:find("clearing", 1, true) ~= nil,
+            "onetap recancel: the new run is 'dirty' (cancel still running): clearing step first")
+        chk(wait(function() return S.active end, 90), "onetap recancel: second setup finished, session active")
+        T.stop("close")
+    elseif case == "stalecancel" then
+        -- a cancel dir left by a waiter that died (its pid is not a cancel waiter)
+        start_tablet("mousepad")
+        chk(wait(function() return S.active end, 60), "onetap stale cancel dir: not blocked, session active")
+        T.stop("close")
+    elseif case == "clock" then
+        -- the wall clock jumps a day forward during a stage: no timeout
+        start_tablet("tablet")
+        chk(wait(function() return has("^setup configfs$") end, 30), "onetap clock: configfs stage running")
+        local real_time = os.time
+        os.time = function(...) return real_time(...) + 86400 end
+        chk(wait(function() return S.active end, 60), "onetap clock: a clock jump does not time a stage out")
+        os.time = real_time
+        T.stop("close")
+    elseif case == "running" then
+        chk(start_tablet("tablet") and S.setup == nil, "onetap running: helper already runs -> session at once")
+        T.stop("close")
+    elseif case == "dirty" then
+        start_tablet("mousepad")
+        chk(wait(function() return S.active end, 60), "onetap dirty: session active")
+        T.stop("close")
+    end
+    C.close(lk); C.close(ctl)
+    run_for(300)
+    chk(#UI.messages >= nmsg, "onetap " .. case .. ": done")
 end
 
 print(string.format("LUA RESULT %s: %d passed, %d failed", SCEN, P, F))

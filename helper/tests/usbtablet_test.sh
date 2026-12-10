@@ -65,7 +65,7 @@ sed 's/^/    marker: /' "$W/restore.marker" | head -3
 chk "awk '{ split(\$3, a, \"=\"); split(\$4, b, \"=\"); if (a[2] != b[2]) bad = 1 } END { exit bad }' $W/restore.marker" "restore.sh runs in its own session (setsid)"
 
 echo "=== round 8: Start: Mousepad / Start: Tablet (reader: $BIN --selftest --touch-src --tap-click)"
-"$BIN" --selftest --touch-src "$F" --tap-click --seconds 10 > "$W/mout" 2> "$W/merr" &
+"$BIN" --selftest --touch-src "$F" --tap-click --seconds 15 > "$W/mout" 2> "$W/merr" &
 kp=$!
 waitfifo
 lua modes; rc=$?
@@ -79,6 +79,26 @@ chk "grep -q '^mode mousepad' $W/m_mouse && grep -q '^mode tablet' $m" "kusbtab 
 chk "[ \$(grep -c '^mbutton DOWN' $W/m_mouse) -eq 1 ] && [ \$(grep -c '^mbutton up' $W/m_mouse) -eq 1 ] && ! grep -q '^button' $W/m_mouse" "mousepad: the tap is one relative click; no absolute button"
 chk "[ -z \"\$(awk '/^mbutton/ { exit } /^mmove/ { print }' $W/m_mouse)\" ] && grep -q '^mmove (+' $W/m_mouse" "mousepad: the tap did not move the pointer; the slide moved it right"
 chk "grep -q '^button DOWN hid(23878,17905) report 01 01 .*tap: click' $W/m_tab && grep -q '^button up   hid(23878,17905)' $W/m_tab && ! grep -q '^mbutton' $W/m_tab" "tablet: the tap is an absolute click at (900,900)"
+awk '/^mode pen/ { t = 1; next } t && /^mode / { exit } t' "$m" > "$W/m_pen"
+chk "grep -q '^mode pen' $m && [ -s $W/m_pen ]" "round 10: kusbtab received the Pen mode record"
+chk "! grep -qE '^(button|mbutton|mmove)' $W/m_pen" "pen: no mouse reports at all in Pen mode"
+chk "[ \$(grep -c '^pen TIP' $W/m_pen) -eq 3 ] && [ \$(grep -c '^pen OUT' $W/m_pen) -eq 3 ] && [ \$(grep -c '^pen HOVER' $W/m_pen) -eq 6 ]" "pen: 3 contacts (stroke, tap, stop while down) = 3 tips, 6 hovers, 3 outs"
+chk "grep -q '^pmove' $W/m_pen" "pen: the stroke moved with the tip down"
+# legal order, tip-up and out-of-range at the last tip-down position
+pen_order() {
+	awk '/^pen |^pmove/ {
+		match($0, /hid\([^)]*\)/); p = substr($0, RSTART, RLENGTH)
+		if ($1 == "pmove") { if (st != "TIP") bad = 1; pos = p; next }
+		s = $2
+		if (st == "" || st == "OUT") { if (s != "HOVER") bad = 1 }
+		else if (st == "HOVER") { if (s == "TIP" && p != pos) bad = 1; if (s == "OUT" && p != pos) bad = 1 }
+		else if (st == "TIP") { if (s != "HOVER" || p != pos) bad = 1 }
+		st = s; pos = p
+	} END { exit (bad || st != "OUT") }' "$1"
+}
+chk "pen_order $W/m_pen" "pen: in range -> tip -> moves -> tip up -> out, positions kept; ends out of range"
+chk "grep -qE '^pen TIP .*report 03 05 .. .. .. .. 00 02' $W/m_pen && grep -qE '^pen OUT .*report 03 00 .. .. .. .. 00 00' $W/m_pen" "pen: report bytes (ID 3, tip+in-range, pressure 512 only with the tip)"
+chk "grep -q '^pen TIP   hid(10612, 9947)' $W/m_pen" "pen: the stroke starts at raw (400,500) = hid(10612,9947)"
 chk "grep -q 'SELFTEST FIFO done (0 resyncs, 0 bytes discarded, dropped 0 partial records' $W/merr" "mode frames are not garbage: $(grep -o 'SELFTEST FIFO done.*' "$W/merr")"
 grep -E "runtime error|Sanitizer" "$W/merr" && X=$((X+1))
 
@@ -133,6 +153,127 @@ chk "grep -q '^ran --feed-deadman pid' $W/restore.marker" "the plugin called res
 chk "! grep -qvE '^ran (koplugin|--feed-deadman) ' $W/restore.marker" "restore.sh only ever called as 'koplugin' or '--feed-deadman'"
 kill -TERM $kp 2>/dev/null; wait $kp
 grep -E "runtime error|Sanitizer" "$W/cerr" && X=$((X+1))
+
+echo "=== round 10: one-tap start (fake setup.sh/restore.sh in $W/plug_helper)"
+ot_prepare() {
+	pkill -f "[k]usbtab --selftest --touch-src $W/" 2>/dev/null
+	rm -rf "$W/plug_helper" "$W/fakeinput" "$W/sys" "$W/gadget" "$W/kusbtab.restore.lock" "$W/usbtablet.cancel"
+	rm -f "$W/calls.log" "$W/fds.log" "$W/setup.sh" "$W/restore.sh" "$W/kusbtab" "$W/kusbtab.pid" "$F" "$W"/usbtablet.stage.* "$W"/.usbtablet.new.*
+	mkdir -p "$W/plug_helper" "$W/fakeinput" "$W/sys/sys/class/udc/fake.usb" "$W/sys/sys/class/power_supply/bd71827_ac" "$W/sys/sys/class/power_supply/bd71827_bat"
+	echo "not attached" > "$W/sys/sys/class/udc/fake.usb/state"
+	printf "USB_UDC_NAME=fake.usb\nUSB_UDC_DRIVER=g_mass_storage\n" > "$W/sys/sys/class/udc/fake.usb/uevent"
+	echo 0 > "$W/sys/sys/class/power_supply/bd71827_ac/online"
+	echo Discharging > "$W/sys/sys/class/power_supply/bd71827_bat/status"
+	: > "$W/fakeinput/event1"; : > "$W/notinput"
+	cp "$BIN" "$W/plug_helper/kusbtab"
+	cat > "$W/plug_helper/setup.sh" <<'EOF'
+#!/bin/sh
+# fake setup.sh for the one-tap tests: logs each stage, can fail/sleep
+T=$(cd "$(dirname "$0")" && pwd)
+st="$1${2:+ $2}"
+echo "setup $st" >> "$T/calls.log"
+ls -l /proc/$$/fd >> "$T/fds.log" 2>&1
+n=$(grep -cx "setup $st" "$T/calls.log")
+if [ "$OT_FAIL" = "$1" ] || [ "$OT_FAIL" = "$1#$n" ]; then
+	echo "setup.sh $1: ERROR: ${OT_MSG:-fake failure at $1}" >&2
+	echo "setup.sh $1: stopped. Undo anything with: sh /tmp/restore.sh" >&2
+	exit 1
+fi
+[ "$OT_SLEEP" = "$1" ] && sleep "${OT_SLEEPS:-3}"
+case "$1" in
+helper)
+	"$T/kusbtab" --selftest --touch-src "$T/kusbtab.fifo" --tap-click --seconds 40 > "$T/kout" 2> "$T/kerr" &
+	echo $! > "$T/kusbtab.pid"
+	n=0; while [ ! -p "$T/kusbtab.fifo" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+	;;
+esac
+echo "setup $st-done" >> "$T/calls.log"
+exit 0
+EOF
+	cat > "$W/plug_helper/restore.sh" <<'EOF'
+#!/bin/sh
+# usbtablet-charge-v2 (fake restore.sh for the one-tap tests)
+T=$(cd "$(dirname "$0")" && pwd)
+echo "restore $1" >> "$T/calls.log"
+p=$(cat "$T/kusbtab.pid" 2>/dev/null)
+[ -n "$p" ] && kill -TERM "$p" 2>/dev/null
+rm -f "$T/kusbtab.fifo" "$T/kusbtab.pid"
+exit 0
+EOF
+	(cd "$W/plug_helper" && sha256sum kusbtab setup.sh restore.sh > helper.sha256)
+}
+otlua() { lua onetap "$1"; }
+stages() { grep '^setup ' "$W/calls.log" 2>/dev/null | grep -v -- '-done$' | sed 's/^setup //' | tr '\n' ',' ; }
+ALL="preflight,deadman,configfs,ffsmod,stockout,gadget,helper fifo,bind,deadman,"
+
+ot_prepare; otlua ok; chk '[ $? -eq 0 ]' "onetap ok: lua passed"
+chk '[ "$(stages)" = "$ALL" ]' "onetap ok: all 9 stages in order, once each (double tap ignored): $(stages)"
+chk "! grep -q fakeinput $W/fds.log && grep -q notinput $W/fds.log" "onetap: KOReader's input fd is not inherited by the stages (a non-input fd is: the check works)"
+chk "[ \"\$(grep '^restore' $W/calls.log | head -n 1)\" = 'restore koplugin-deadman' ]" "onetap ok: no restore before the dead-man's (the session end's restore comes after it)"
+chk "[ -x $W/kusbtab ] && cmp -s $W/setup.sh $W/plug_helper/setup.sh && cmp -s $W/restore.sh $W/plug_helper/restore.sh && ! ls $W/.usbtablet.new.* >/dev/null 2>&1" "onetap ok: helper files copied to tmp, kusbtab executable, no temp copies left"
+
+for fs in preflight deadman configfs ffsmod stockout gadget helper bind "deadman#2"; do
+	ot_prepare; OT_FAIL="$fs" otlua fail; chk '[ $? -eq 0 ]' "onetap fail at $fs: lua passed"
+	s=${fs%#2}
+	last=$(stages | tr ',' '\n' | grep -v '^$' | tail -n 1)
+	chk "[ \"$last\" = \"$s\" ] || [ \"$last\" = \"$s fifo\" ]" "onetap fail at $fs: no stage after it (last '$last')"
+	chk "[ \"\$(tail -n 1 $W/calls.log)\" = 'restore koplugin' ]" "onetap fail at $fs: restore.sh ran after the failed stage"
+done
+ot_prepare; OT_FAIL=preflight OT_MSG="UDC state is 'configured', need 'not attached' (unplug the cable)" OT_WANT="Unplug the cable, then tap again" otlua fail
+chk '[ $? -eq 0 ]' "onetap: preflight's cable error -> 'Unplug the cable, then tap again'"
+ot_prepare; echo corrupt >> "$W/plug_helper/setup.sh"; OT_NORESTORE=1 OT_WANT="do not match helper.sha256" otlua fail
+chk '[ $? -eq 0 ]' "onetap: a corrupt helper file is refused (checksum)"
+chk '[ -z "$(stages)" ] && [ ! -e $W/setup.sh ]' "onetap: checksum failure: no stage ran, nothing put in place"
+
+ot_prepare; echo 1 > "$W/sys/sys/class/power_supply/bd71827_ac/online"; otlua cable; chk '[ $? -eq 0 ]' "onetap: cable in -> refused before anything runs"
+
+for c in cancel suspend; do
+	ot_prepare; OT_SLEEP=configfs OT_SLEEPS=3 otlua $c; chk '[ $? -eq 0 ]' "onetap $c: lua passed"
+	chk "awk '/^setup configfs-done/ { d = NR } /^restore koplugin-cancel/ { r = NR } END { exit !(d && r > d) }' $W/calls.log" "onetap $c: restore.sh only after the running stage ended"
+	chk "! grep -q '^setup ffsmod' $W/calls.log" "onetap $c: no further stage"
+done
+
+ot_prepare; OT_SLEEP=ffsmod OT_SLEEPS=31 OT_TIMEOUT=2 otlua timeout; chk '[ $? -eq 0 ]' "onetap timeout: lua passed"
+chk "! grep -q '^setup ffsmod-done' $W/calls.log && ! pgrep -f '^sleep 31\$' >/dev/null" "onetap timeout: the hung stage was killed (process group) before restore.sh"
+
+ot_prepare; OT_SLEEP=configfs OT_SLEEPS=3 otlua recancel; chk '[ $? -eq 0 ]' "onetap recancel (cancel, then Start at once): lua passed"
+chk "awk '/^setup configfs-done/ && !d { d = NR } /^restore koplugin-cancel/ { c = NR } /^restore koplugin-setup/ { s = NR } /^setup preflight\$/ { p[++np] = NR } END { exit !(d && c > d && s > c && np == 2 && p[2] > s) }' $W/calls.log" "onetap recancel: old stage ends, then the old waiter's restore, then the new run's restore, then its stages"
+chk "! awk '/^setup preflight\$/ { n++ } n == 2 && !b && /^restore/ { bad = 1 } /^setup bind-done/ { b = 1 } END { exit !bad }' $W/calls.log" "onetap recancel: no restore runs during the second setup"
+chk '[ ! -e $W/usbtablet.cancel ] && ! ls $W/usbtablet.stage.* >/dev/null 2>&1' "onetap recancel: cancel dir and stage files cleaned up"
+ot_prepare; mkdir "$W/usbtablet.cancel"; echo 1 > "$W/usbtablet.cancel/pid"; otlua stalecancel; chk '[ $? -eq 0 ] && [ ! -e $W/usbtablet.cancel ]' "onetap: a stale cancel dir (pid 1 is no cancel waiter) is removed, not waited on"
+ot_prepare; OT_SLEEP=configfs OT_SLEEPS=3 OT_TIMEOUT=10 otlua clock; chk '[ $? -eq 0 ]' "onetap: stage timeout counts polls, a wall-clock jump (+1 day) does not time a stage out"
+ot_prepare; cp "$BIN" "$W/kusbtab"
+"$W/kusbtab" --selftest --touch-src "$F" --tap-click --seconds 20 > "$W/rout" 2> "$W/rerr" &
+rp=$!; waitfifo
+otlua running; chk '[ $? -eq 0 ]' "onetap running: lua passed"
+chk '[ ! -e $W/calls.log ]' "onetap running: no setup stage, no restore before stop"
+kill $rp 2>/dev/null; wait $rp 2>/dev/null
+
+ot_prepare; mkfifo -m 600 "$F"; otlua dirty; chk '[ $? -eq 0 ]' "onetap dirty: lua passed"
+chk "[ \"\$(head -n 1 $W/calls.log)\" = 'restore koplugin-setup' ] && [ \"\$(stages)\" = \"$ALL\" ]" "onetap dirty (stale FIFO): restore.sh first, then all stages"
+pkill -f "[k]usbtab --selftest --touch-src $W/" 2>/dev/null
+
+ot_prepare; (cd "$W" && OT_REL=1 otlua ok); chk '[ $? -eq 0 ]' "onetap: relative helper dir (KOReader loads plugins by a relative path): lua passed"
+chk '[ "$(stages)" = "$ALL" ]' "onetap relative dir: all 9 stages ran"
+pkill -f "[k]usbtab --selftest --touch-src $W/" 2>/dev/null
+
+# the same one-tap commands with busybox applets first on PATH (as on the
+# Kindle: sh = ash, setsid, sha256sum, sed, cp, mv, kill builtin, ...)
+if command -v busybox >/dev/null 2>&1; then
+	echo "=== round 10: one-tap with busybox applets ($(busybox | head -n 1 | cut -c1-40))"
+	BB="$W/bb"
+	otbb() { PATH="$BB:$PATH" lua onetap "$1"; }
+	bbprep() { ot_prepare; rm -rf "$BB"; mkdir -p "$BB"; for a in sh setsid sha256sum sed cp mv chmod sleep kill cat rm ls grep cmp tr head tail cut awk mkdir pwd dirname; do ln -s "$(command -v busybox)" "$BB/$a"; done; }
+	bbprep; otbb ok; chk '[ $? -eq 0 ] && [ "$(stages)" = "$ALL" ]' "busybox: onetap ok, all stages"
+	bbprep; OT_FAIL=gadget otbb fail; chk '[ $? -eq 0 ]' "busybox: failure at gadget -> restore, error shown"
+	bbprep; echo corrupt >> "$W/plug_helper/kusbtab"; OT_NORESTORE=1 OT_WANT="do not match helper.sha256" otbb fail; chk '[ $? -eq 0 ]' "busybox: corrupt kusbtab refused by sha256sum -c"
+	bbprep; OT_SLEEP=configfs OT_SLEEPS=3 otbb cancel; chk "[ \$? -eq 0 ] && awk '/^setup configfs-done/ { d = NR } /^restore koplugin-cancel/ { r = NR } END { exit !(d && r > d) }' $W/calls.log" "busybox: cancel waits for the stage, then restore"
+	bbprep; OT_SLEEP=ffsmod OT_SLEEPS=31 OT_TIMEOUT=2 otbb timeout
+	chk "[ \$? -eq 0 ] && ! grep -q '^setup ffsmod-done' $W/calls.log && ! pgrep -f '^sleep 31\$' >/dev/null" "busybox: timeout kills the stage's process group (kill -TERM -PGID in ash), then restore"
+	pkill -f "[k]usbtab --selftest --touch-src $W/" 2>/dev/null
+else
+	echo "SKIP: no busybox for the busybox one-tap run"
+fi
 
 rm -rf "$W"
 echo "USBTABLET TEST RESULT: $P passed, $X failed"

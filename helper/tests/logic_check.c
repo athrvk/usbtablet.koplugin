@@ -545,7 +545,9 @@ static void rec_relb(int btn, const char *why)
 { if (nr < 512) R[nr++] = (struct recev){ 'B', btn, 0, 0, why }; }
 static void rec_move(int dx, int dy)
 { if (nr < 512) R[nr++] = (struct recev){ 'M', 0, dx, dy, NULL }; }
-static const struct tap_out REC = { rec_abs, rec_relb, rec_move };
+static void rec_pen(int flags, int hx, int hy, const char *why)
+{ if (nr < 512) R[nr++] = (struct recev){ 'P', flags, hx, hy, why }; }
+static const struct tap_out REC = { rec_abs, rec_relb, rec_move, rec_pen };
 
 /* absolute button transitions recorded so far: "1@x,y 0@x,y ..." */
 static int abs_edges(int *btn, int *x, int *y, int max)
@@ -983,6 +985,319 @@ static void queue_tests(void)
 	memset(&A, 0, sizeof A);
 }
 
+/* ===================== round 10: Pen mode ============================== */
+
+/* 'P' records: is every state change legal, and do tip-up / out-of-range
+ * carry the last position? (0 -> IN -> IN|TIP -> IN -> 0; moves only with
+ * the tip down). Returns 1 if fine; *final = last pen state. */
+static int pen_seq_ok(int from, int *final)
+{
+	int i, cur = 0, lx = -1, ly = -1, ok = 1;
+	for (i = from; i < nr; i++) {
+		int f;
+		if (R[i].k != 'P') continue;
+		f = R[i].btn;
+		if (f == cur) {                          /* a move */
+			if (f != (PEN_TIP | PEN_INRANGE)) ok = 0;
+		} else if (cur == 0) {
+			if (f != PEN_INRANGE) ok = 0;    /* never straight to the tip */
+		} else if (cur == PEN_INRANGE) {
+			if (f == 0 && (R[i].x != lx || R[i].y != ly)) ok = 0;
+			if (f != 0 && f != (PEN_TIP | PEN_INRANGE)) ok = 0;
+			if (f == (PEN_TIP | PEN_INRANGE) && (R[i].x != lx || R[i].y != ly)) ok = 0;
+		} else {                                 /* tip down */
+			if (f != PEN_INRANGE || R[i].x != lx || R[i].y != ly) ok = 0;
+		}
+		cur = f; lx = R[i].x; ly = R[i].y;
+	}
+	*final = cur;
+	return ok;
+}
+
+static void pen_tests(void)
+{
+	int fin, i, j0;
+	unsigned seed = 12345;
+
+	CHECK(fifo_ctl_mode((int32_t)(FIFO_CTL_MAGIC | MODE_PEN)) == MODE_PEN &&
+	      fifo_ctl_mode((int32_t)(FIFO_CTL_MAGIC | (15 << 8) | MODE_PEN)) == MODE_PEN &&
+	      fifo_ctl_mode((int32_t)(FIFO_CTL_MAGIC | 4)) == MODE_MOUSE && !strcmp(mode_name(MODE_PEN), "pen"),
+	      "control value m = 3 is Pen (also with a speed byte); m = 4 is still Mousepad");
+	{
+		uint8_t b[64];
+		struct input_event e;
+		struct touch t;
+		struct fifo_rx rx;
+		int n;
+		memset(&t, 0, sizeof t); memset(&rx, 0, sizeof rx);
+		n = rec(b, EV_MSC, MSC_RAW, (int32_t)(FIFO_CTL_MAGIC | MODE_PEN));
+		CHECK(fifo_decode(b, &e) == 0, "the Pen control record is on the FIFO whitelist");
+		n += rec(b + n, EV_SYN, SYN_REPORT, 0);
+		fifo_feed(&rx, &t, b, (size_t)n, 0, NULL);
+		CHECK(rx.bad == 0 && rx.ctl == 1, "Pen control frame accepted (no resync)");
+	}
+
+	/* a stroke: in range at the landing point, tip down there, moves, tip
+	 * up at the last position, out of range there; no tap logic */
+	reset_tap(0, 200);
+	tap_set_pmode(&TT, &REC, MODE_PEN);
+	CHECK(TT.pen == 1 && TT.rel == 0, "Pen mode set");
+	nr = 0;
+	tf(1, 100, 100, 0);
+	CHECK(nr == 2 && R[0].k == 'P' && R[0].btn == PEN_INRANGE && R[0].x == SX(100) &&
+	      R[1].btn == (PEN_TIP | PEN_INRANGE) && R[1].x == SX(100) && R[1].y == SY(100),
+	      "pen down: IN RANGE, then TIP DOWN, both at the landing point");
+	tf(1, 110, 120, 12);
+	CHECK(nr == 3 && R[2].btn == (PEN_TIP | PEN_INRANGE) && R[2].x == SX(110) && R[2].y == SY(120), "slide: tip-down move");
+	tf(1, 110, 120, 62);
+	CHECK(nr == 3, "keepalive at the same spot: nothing new");
+	tf(0, 115, 125, 70);
+	CHECK(nr == 6 && R[3].btn == (PEN_TIP | PEN_INRANGE) && R[3].x == SX(115) && R[3].y == SY(125) &&
+	      R[4].btn == PEN_INRANGE && R[4].x == SX(115) && R[4].y == SY(125) &&
+	      R[5].btn == 0 && R[5].x == SX(115) && R[5].y == SY(125),
+	      "lift frame that moved: tip-down move there first, then TIP UP and OUT OF RANGE at that last tip-down position");
+	CHECK(pen_seq_ok(0, &fin) && fin == 0 && TT.pflags == 0, "stroke sequence legal, pen ends out of range");
+	CHECK(count_k('A') == 0 && count_k('B') == 0 && count_k('M') == 0 && tap_due(&TT) == -1 && TT.strokes == 1 && TT.clicks == 0,
+	      "Pen: no mouse reports, no click timer, no tap logic");
+
+	/* a quick tap is just a short stroke (Windows: pen tap), and a long
+	 * still press stays a pressed tip (no tap timing at all) */
+	nr = 0;
+	tf(1, 300, 300, 1000); tf(0, 300, 300, 1040);
+	CHECK(nr == 4 && pen_seq_ok(0, &fin) && fin == 0 && tap_due(&TT) == -1, "quick tap: in, tip, up, out; no timer");
+	nr = 0;
+	hold(400, 400, 2000, 3000);
+	CHECK(nr == 2 && TT.pflags == (PEN_TIP | PEN_INRANGE), "1 s still press: tip stays down");
+	tf(0, 400, 400, 3020);
+	CHECK(pen_seq_ok(0, &fin) && fin == 0, "and comes up on lift");
+
+	/* aborts: never a stuck tip */
+	{
+		static const char *whys[] = { "silence watchdog", "FIFO writer gone", "FIFO garbage/misaligned: pen up, resync",
+					      "stale partial FIFO record dropped: pen up", "touch state resync" };
+		for (i = 0; i < 5; i++) {
+			unsigned a0 = TT.aborts;
+			nr = 0;
+			tf(1, 500, 500, 0); tf(1, 520, 530, 10);
+			tabort(520, 530, 20, whys[i]);
+			CHECK(nr == 5 && R[3].btn == PEN_INRANGE && R[3].x == SX(520) && R[4].btn == 0 && R[3].why == whys[i] &&
+			      TT.pflags == 0 && TT.aborts == a0 + 1 && pen_seq_ok(0, &fin),
+			      "abort '%s': tip up, out of range, counted", whys[i]);
+		}
+		nr = 0;
+		tabort(0, 0, 30, "silence watchdog");
+		CHECK(nr == 0, "abort while out of range: nothing sent");
+	}
+
+	/* mode changes release the OLD mode first, in every direction */
+	nr = 0;
+	tf(1, 200, 200, 0);
+	tap_set_pmode(&TT, &REC, MODE_TABLET);
+	CHECK(nr == 4 && R[2].btn == PEN_INRANGE && R[3].btn == 0 && TT.pen == 0 && TT.rel == 0 && TT.pflags == 0,
+	      "Pen -> Tablet with the tip down: tip up, out of range, then Tablet");
+	nr = 0;
+	tf(1, 100, 100, 100); tf(0, 100, 100, 150); tap_tick(&TT, &REC, 200);
+	CHECK(count_k('P') == 0 && TT.clicks >= 1, "Tablet after Pen: taps click again (tap logic back)");
+	/* Tablet mid-drag -> Pen: the absolute button is released first */
+	reset_tap(0, 200);
+	tf(1, 100, 100, 0); tf(0, 100, 100, 60); tap_tick(&TT, &REC, 110);
+	tf(1, 100, 100, 200); tf(1, 140, 100, 220);           /* tap-drag: button down */
+	CHECK(TT.btn == 1, "tablet tap-drag holds the button");
+	j0 = nr;
+	tap_set_pmode(&TT, &REC, MODE_PEN);
+	CHECK(TT.btn == 0 && TT.pen == 1 && nr > j0 && R[nr - 1].k == 'A' && R[nr - 1].btn == 0,
+	      "Tablet -> Pen mid-drag: absolute button released before Pen");
+	/* Mousepad mid-drag -> Pen -> Mousepad */
+	reset_tap(1, 200);
+	tf(1, 100, 100, 0); tf(0, 100, 100, 60); tap_tick(&TT, &REC, 110);
+	tf(1, 100, 100, 200); tf(1, 160, 100, 220);
+	CHECK(TT.btn == 1, "mousepad tap-drag holds the button");
+	tap_set_pmode(&TT, &REC, MODE_PEN);
+	CHECK(TT.btn == 0 && R[nr - 1].k == 'B' && R[nr - 1].btn == 0, "Mousepad -> Pen mid-drag: relative button released");
+	nr = 0;
+	tf(1, 300, 300, 300);
+	tap_set_pmode(&TT, &REC, MODE_MOUSE);
+	CHECK(TT.rel == 1 && TT.pen == 0 && TT.pflags == 0 && pen_seq_ok(0, &fin) && fin == 0, "Pen -> Mousepad with the tip down: pen lifted");
+	tap_set_pmode(&TT, &REC, MODE_MOUSE);
+	CHECK(TT.rel == 1, "same mode again: no-op");
+	/* the round-8 interface still switches Tablet/Mousepad, and leaves Pen */
+	tap_set_pmode(&TT, &REC, MODE_PEN);
+	tap_set_mode(&TT, &REC, 0);
+	CHECK(TT.pen == 0 && TT.rel == 0, "tap_set_mode(rel 0) from Pen: Tablet");
+
+	/* fuzz: random downs, moves, lifts, aborts and mode changes; the pen
+	 * sequence is always legal and every run ends out of range */
+	{
+		int bad = 0, k, x = 600, y = 800, down = 0, mode = MODE_PEN;
+		int64_t t = 0;
+		reset_tap(0, 200);
+		tap_set_pmode(&TT, &REC, MODE_PEN);
+		for (k = 0; k < 20000; k++) {
+			unsigned r;
+			seed = seed * 1103515245u + 12345u;
+			r = (seed >> 16) % 100;
+			t += 7;
+			if (nr > 400) {                  /* keep the recorder small */
+				if (!pen_seq_ok(0, &fin)) bad++;
+				/* restart the check from a clean state */
+				tabort(x, y, t, "fuzz checkpoint");
+				tap_tick(&TT, &REC, t + 100);
+				nr = 0;
+				down = 0;
+				continue;
+			}
+			if (r < 50) { x = (x + (int)(seed % 21) - 10 + 1236) % 1236; y = (y + (int)(seed % 17) - 8 + 1648) % 1648; tf(down = 1, x, y, t); }
+			else if (r < 70) { tf(down = 0, x, y, t); }
+			else if (r < 80) { tabort(x, y, t, "fuzz abort"); down = 0; }
+			else if (r < 85) { mode = 1 + (int)(seed % 3); tap_set_pmode(&TT, &REC, mode); down = 0; }
+			else tap_tick(&TT, &REC, t);
+			(void)down;
+		}
+		tap_set_pmode(&TT, &REC, MODE_PEN);
+		tabort(x, y, t + 10, "fuzz end");
+		if (!pen_seq_ok(0, &fin)) bad++;
+		CHECK(bad == 0 && TT.pflags == 0, "fuzz (20000 steps, all modes): pen sequences legal, ends out of range (%d bad)", bad);
+	}
+}
+
+/* Pen on the ep1 side: real AIO, slow host */
+static void pen_queue_tests(void)
+{
+	char path[] = "/tmp/kusbtab-logic-p.XXXXXX";
+	int fd, i, ok, cur, edges;
+	int lastx = -1, lasty = -1;
+
+	fd = mkstemp(path);
+	memset(&A, 0, sizeof A);
+	A.ep1 = fd;
+	A.efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (fd < 0 || A.efd < 0 || sys_io_setup(4, &A.ctx) < 0) {
+		printf("SKIP AIO pen queue run (io_setup: %s)\n", strerror(errno));
+		if (fd >= 0) { close(fd); unlink(path); }
+		return;
+	}
+	A.enabled = 1; A.tap_click = 1; A.mode = MODE_PEN;
+	tap_init(&A.tap, 0, 200);
+	A.tap.pen = 1;
+	make_report(A.report, 0, 0, 0);
+	make_pen_report(A.pen_report, 0, 0, 0);
+
+	/* resend in Pen: the pen state, never the absolute pointer or a relative report */
+	ep1_resend_current();
+	CHECK(A.pen_pending == 1 && A.pending == 0 && A.rel_force == 0, "resend (ENABLE/RESUME) in Pen: pen report only");
+	ep1_try_send();
+	CHECK(A.inflight && A.inflight_buf[0] == REPORT_ID_PEN && A.cb.aio_nbytes == PEN_REPORT_LEN,
+	      "pen report submitted with 8 bytes (report ID 3)");
+
+	/* slow host: the report stays in flight while a tap and a stroke happen */
+	tap_frame(&A.tap, &run_out, 1, 100, 100, SX(100), SY(100), 0, NULL);
+	tap_frame(&A.tap, &run_out, 0, 100, 100, SX(100), SY(100), 40, NULL);
+	tap_frame(&A.tap, &run_out, 1, 300, 300, SX(300), SY(300), 100, NULL);
+	for (i = 1; i <= 10; i++)
+		tap_frame(&A.tap, &run_out, 1, 300 + 5 * i, 300, SX(300 + 5 * i), SY(300), 100 + 12 * i, NULL);
+	tap_frame(&A.tap, &run_out, 0, 360, 300, SX(360), SY(300), 300, NULL);
+	CHECK(A.eq.n == 9, "tap (4 edges) + stroke (2 edges, last move, 2 edges) queued in order (%d)", A.eq.n);
+	sent_n = 0;
+	drain_host(fd);
+	ok = 1; cur = 0; edges = 0;
+	for (i = 0; i < sent_n; i++) {
+		int f = sent[i][1];
+		if (sent[i][0] != REPORT_ID_PEN) ok = 0;
+		if (f != cur) {
+			edges++;
+			if ((cur == 0 && f != PEN_INRANGE) || (cur == (PEN_TIP | PEN_INRANGE) && f != PEN_INRANGE)) ok = 0;
+			if (cur == (PEN_TIP | PEN_INRANGE) && ((sent[i][2] | sent[i][3] << 8) != lastx || (sent[i][4] | sent[i][5] << 8) != lasty)) ok = 0;
+		}
+		if ((f & PEN_TIP) != 0 && (sent[i][6] | sent[i][7] << 8) != PEN_PRESSURE) ok = 0;
+		if ((f & PEN_TIP) == 0 && (sent[i][6] | sent[i][7]) != 0) ok = 0;
+		cur = f; lastx = sent[i][2] | sent[i][3] << 8; lasty = sent[i][4] | sent[i][5] << 8;
+	}
+	CHECK(ok && edges == 8 && cur == 0 && A.host_btn[REPORT_ID_PEN] == 0,
+	      "slow host: tap and stroke reach the host in order (%d edges, %d reports); tip up at the last tip-down position; pressure %d only with the tip",
+	      edges, sent_n, PEN_PRESSURE);
+	CHECK(sent_n >= 2 && (sent[sent_n - 3][2] | sent[sent_n - 3][3] << 8) == SX(360),
+	      "the last move (x %d) was sent with the tip down before the tip came up", SX(360));
+
+	/* a cancelled tip-down edge goes out again before its tip-up */
+	{
+		uint8_t down[REPORT_MAX], up[REPORT_MAX], out[REPORT_MAX];
+		make_pen_report(down, PEN_TIP | PEN_INRANGE, 5, 5);
+		make_pen_report(up, PEN_INRANGE, 5, 5);
+		make_pen_report(out, 0, 5, 5);
+		A.eq.n = 0; A.pen_pending = 0;
+		A.host_btn[REPORT_ID_PEN] = PEN_INRANGE;
+		memcpy(A.inflight_buf, down, REPORT_MAX); A.inflight = 1;
+		eq_push(&A.eq, up); eq_push(&A.eq, out);
+		memcpy(A.pen_report, out, REPORT_MAX);
+		ep1_finished(-ECONNRESET);
+		CHECK(A.eq.n == 3 && memcmp(A.eq.r[A.eq.head], down, PEN_REPORT_LEN) == 0, "cancelled tip-down: back at the queue front");
+		sent_n = 0; drain_host(fd);
+		CHECK(sent_n == 3 && sent[0][1] == (PEN_TIP | PEN_INRANGE) && sent[1][1] == PEN_INRANGE && sent[2][1] == 0 &&
+		      A.host_btn[REPORT_ID_PEN] == 0, "then tip down, tip up, out of range");
+		/* a cancelled OUT OF RANGE (tip already up): resent too, so the pen never stays hovering */
+		A.host_btn[REPORT_ID_PEN] = PEN_INRANGE;
+		memcpy(A.inflight_buf, out, REPORT_MAX); A.inflight = 1;
+		ep1_finished(-ECONNRESET);
+		CHECK(A.eq.n == 1 && A.eq.r[A.eq.head][1] == 0, "cancelled out-of-range edge: requeued");
+		sent_n = 0; drain_host(fd);
+		CHECK(A.host_btn[REPORT_ID_PEN] == 0, "host ends out of range");
+		/* a cancelled tip-down MOVE (state unchanged): only the latest pen state again */
+		make_pen_report(A.pen_report, PEN_TIP | PEN_INRANGE, 9, 9);
+		A.host_btn[REPORT_ID_PEN] = PEN_TIP | PEN_INRANGE;
+		memcpy(A.inflight_buf, A.pen_report, REPORT_MAX); A.inflight = 1;
+		ep1_finished(-ECONNRESET);
+		CHECK(A.eq.n == 0 && A.pen_pending == 1 && A.pending == 0, "cancelled pen move: latest pen state resent, no absolute report");
+		sent_n = 0; drain_host(fd);
+		run_pen(PEN_INRANGE, 9, 9, NULL); run_pen(0, 9, 9, NULL);
+		sent_n = 0; drain_host(fd);
+		CHECK(A.host_btn[REPORT_ID_PEN] == 0, "and lifted");
+	}
+
+	/* overflow with the host's tip down: tip up is still sent before out of range */
+	A.inflight = 1; memcpy(A.inflight_buf, A.pen_report, REPORT_MAX);   /* stuck */
+	A.host_btn[REPORT_ID_PEN] = PEN_TIP | PEN_INRANGE;
+	for (i = 0; i < 12; i++) {
+		tap_frame(&A.tap, &run_out, 1, 600 + i, 600, SX(600 + i), SY(600), 1000 + 30 * i, NULL);
+		tap_frame(&A.tap, &run_out, 0, 600 + i, 600, SX(600 + i), SY(600), 1010 + 30 * i, NULL);
+	}
+	CHECK(A.eq.overflows >= 1 && A.eq.n <= EQ_MAX, "pen overflow: queue bounded (%d queued, %u overflows)", A.eq.n, A.eq.overflows);
+	A.inflight = 0;
+	sent_n = 0; drain_host(fd);
+	ok = sent_n > 0 && sent[sent_n - 1][1] == 0 && A.host_btn[REPORT_ID_PEN] == 0;
+	for (i = 1; i < sent_n; i++)
+		if (sent[i - 1][1] == (PEN_TIP | PEN_INRANGE) && sent[i][1] == 0) ok = 0;
+	CHECK(ok, "pen overflow: host ends out of range, never tip down -> out without tip up (%d reports)", sent_n);
+	/* overflow right when the host has the tip down and the newest state is out */
+	A.eq.n = 0; A.pen_pending = 0;
+	make_pen_report(A.pen_report, 0, 77, 88);
+	A.host_btn[REPORT_ID_PEN] = PEN_TIP | PEN_INRANGE;
+	ep1_overflow();
+	CHECK(A.eq.n == 1 && A.eq.r[A.eq.head][1] == PEN_INRANGE && (A.eq.r[A.eq.head][2] | A.eq.r[A.eq.head][3] << 8) == 77 &&
+	      A.pen_pending == 1, "ep1_overflow: tip up (in range) queued at the last position, then the latest state");
+	sent_n = 0; drain_host(fd);
+	CHECK(sent_n == 2 && sent[0][1] == PEN_INRANGE && sent[1][1] == 0, "sent: tip up, out of range");
+
+	/* mode change Pen -> Mousepad with the tip down, through run_set_mode */
+	fifo_gain = 0; A.mouse_gain = 100;
+	tap_frame(&A.tap, &run_out, 1, 800, 800, SX(800), SY(800), 5000, NULL);
+	run_set_mode(MODE_MOUSE);
+	sent_n = 0; drain_host(fd);
+	CHECK(A.mode == MODE_MOUSE && A.host_btn[REPORT_ID_PEN] == 0 && A.tap.pflags == 0 && !A.tap.pen,
+	      "Pen -> Mousepad mid-stroke: the host's pen ends out of range");
+	run_set_mode(MODE_PEN);
+	CHECK(A.mode == MODE_PEN && A.tap.pen, "Mousepad -> Pen");
+	/* RESUME in Pen with exactly the newest pen state still queued: no resend flag */
+	A.pen_pending = 0;
+	A.inflight = 1; memcpy(A.inflight_buf, A.pen_report, REPORT_MAX);
+	A.pen_pending = ep1_resume_pending(A.pen_pending, A.inflight,
+		memcmp(A.inflight_buf, A.pen_report, PEN_REPORT_LEN) == 0);
+	CHECK(A.pen_pending == 0, "RESUME rule: newest pen state still queued -> not marked again");
+	A.inflight = 0;
+
+	close(A.efd); close(fd); unlink(path);
+	memset(&A, 0, sizeof A);
+}
+
 /* D6: ep1 resubmission holdoff schedule */
 static void holdoff_tests(void)
 {
@@ -1388,7 +1703,9 @@ int main(int argc, char **argv)
 	tap_tests();
 	rel_tests();
 	tap_fifo_tests();
+	pen_tests();
 	queue_tests();
+	pen_queue_tests();
 	gone_fake_tests();
 	gone_tests(argv[0]);
 

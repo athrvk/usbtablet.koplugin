@@ -380,12 +380,14 @@ gadget)
 	mkdir "$G" || die "mkdir $G"
 	echo $VID > "$G/idVendor" || die "idVendor"
 	echo $PID > "$G/idProduct" || die "idProduct"
-	echo 0x0100 > "$G/bcdDevice" || die "bcdDevice"
+	# round 10: new bcdDevice and serial, so Windows enumerates a fresh device
+	# (new name, pen collection) instead of reusing its cache for kusbtab0001
+	echo 0x0200 > "$G/bcdDevice" || die "bcdDevice"
 	echo 0x0200 > "$G/bcdUSB" || die "bcdUSB"
 	mkdir "$G/strings/0x409" || die "mkdir strings"
-	echo "kusbtab0001" > "$G/strings/0x409/serialnumber" || die "serialnumber"
-	echo "Kindle test" > "$G/strings/0x409/manufacturer" || die "manufacturer"
-	echo "Kindle USB tablet (test)" > "$G/strings/0x409/product" || die "product"
+	echo "kusbtab0002" > "$G/strings/0x409/serialnumber" || die "serialnumber"
+	echo "usbtablet" > "$G/strings/0x409/manufacturer" || die "manufacturer"
+	echo "Kindle Tablet" > "$G/strings/0x409/product" || die "product"
 	mkdir "$G/configs/c.1" || die "mkdir config"
 	mkdir "$G/configs/c.1/strings/0x409" || die "mkdir config strings"
 	echo "tablet" > "$G/configs/c.1/strings/0x409/configuration" || die "configuration"
