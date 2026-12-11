@@ -702,6 +702,8 @@ local SC_VARIANTS = {
     { "off", { api = 1, status = function() return { api = 1, enabled = false, stop = 80, resume = 40 } end } },
     { "on", { api = 1, status = function() return { api = 1, enabled = true, stop = 80, resume = 40 } end } },
     { "unknown", { api = 1, status = function() return nil end } },
+    { "inactive", { api = 1, status = function() return { api = 1, enabled = true, active = false, stop = 80, resume = 40 } end } },
+    { "nonumbers", { api = 1, status = function() return { api = 1, enabled = true } end } },
 }
 
 if SCEN == "ui" then
@@ -776,11 +778,52 @@ if SCEN == "ui" then
             end
         end
     end
-    chk(#layouts == 63, "ui: " .. #layouts .. " layouts built (portrait, landscape, both DRAW sides, 3 monitor shapes, 4 charge states)")
+    chk(#layouts == 67, "ui: " .. #layouts .. " layouts built (portrait, landscape, both DRAW sides, 3 monitor shapes, 6 charge states)")
+    -- Settings: no two elements (headers, rules, rows, buttons, the charge
+    -- lines) overlap, every text starts inside its element and stays within
+    -- its width, everything ends above the bottom margin
+    local bad_set, n_set = {}, 0
+    for _, it in ipairs(layouts) do
+        if it.name:match("^menu%-settings%-") then
+            n_set = n_set + 1
+            local els = it.L.els
+            for a = 1, #els do
+                local e = els[a]
+                if e.y + e.h > it.L.h - 30 then bad_set[#bad_set + 1] = it.name .. ":" .. e.id .. " too low" end
+                for _, t in ipairs(e.texts) do
+                    local x0 = t.a == "mm" and t.x - t.maxw / 2 or t.x
+                    local y0 = t.a == "la" and t.y or t.y - t.maxh / 2
+                    if x0 < e.x or x0 + t.maxw > e.x + e.w or y0 < e.y or y0 >= e.y + e.h then
+                        bad_set[#bad_set + 1] = it.name .. ":" .. e.id .. " text '" .. t.t .. "' outside"
+                    end
+                end
+                for b = a + 1, #els do
+                    local o = els[b]
+                    if e.x < o.x + o.w and o.x < e.x + e.w and e.y < o.y + o.h and o.y < e.y + e.h then
+                        bad_set[#bad_set + 1] = it.name .. ":" .. e.id .. "/" .. o.id
+                    end
+                end
+            end
+        end
+    end
+    chk(n_set == 12 and #bad_set == 0, "ui: Settings (" .. n_set .. " layouts): nothing overlaps, texts inside their elements " .. table.concat(bad_set, ", "))
     -- the Settings charge line follows Smart charge limit's state
-    local function charge_text(L) for _, e in ipairs(L.els) do if e.id == "charge" then return e.texts[1].t, e.hit end end end
-    local want_txt = { missing = "Install the Smart charge limit", off = "Off (Smart charge limit)",
-                       on = "On: pause at 80 %, resume at 40 %", unknown = "Unknown (Smart charge limit)" }
+    -- (the lines are joined: in landscape they are wrapped)
+    local function charge_text(L)
+        for _, e in ipairs(L.els) do
+            if e.id == "charge" then
+                local ts = {}
+                for _, t in ipairs(e.texts) do ts[#ts + 1] = t.t end
+                return table.concat(ts, " "), e.hit
+            end
+        end
+    end
+    local want_txt = { missing = "Install the Smart charge limit plugin. The charge limit is now a separate plugin.",
+                       off = "Off (Smart charge limit) Change it in Settings › Device › Smart charge limit.",
+                       on = "On: pause at 80 %, resume at 40 % Change it in Settings › Device › Smart charge limit.",
+                       unknown = "Unknown (Smart charge limit) Change it in",
+                       inactive = "On, but not working right now See Settings › Device › Smart charge limit.",
+                       nonumbers = "On (Smart charge limit) Change it in" }
     local cs_ok = 0
     for _, it in ipairs(layouts) do
         local v = it.name:match("^menu%-settings%-sc(%a+)%-")
@@ -790,7 +833,35 @@ if SCEN == "ui" then
             else print("    " .. it.name .. ": " .. tostring(t)) end
         end
     end
-    chk(cs_ok == 8, "ui: Settings shows the Smart charge limit state (missing / off / on 80-40 / unknown), not tappable")
+    chk(cs_ok == 12, "ui: Settings shows the Smart charge limit state (missing / off / on 80-40 / unknown / not working / on), not tappable")
+    -- the order and wording of the mockup (settings-v2), and the landscape
+    -- wrap of the charge lines
+    local function texts_of(L, id) for _, e in ipairs(L.els) do if e.id == id then return e end end end
+    local order_ok = true
+    for _, it in ipairs(layouts) do
+        if it.name:match("^menu%-settings%-") then
+            local seq = {}
+            for _, e in ipairs(it.L.els) do
+                if e.id:match("^section:") or e.id:match("^rowtitle:") then seq[#seq + 1] = e.texts[1].t end
+            end
+            if table.concat(seq, "|") ~= "MOUSE & DRAW|Screen|Pointer speed|DRAW button|PEN TABLET & ABSOLUTE MOUSE|Monitor shape|BATTERY|Charge limit" then
+                order_ok = false; print("    " .. it.name .. ": " .. table.concat(seq, "|"))
+            end
+        end
+    end
+    chk(order_ok, "ui: Settings order: Mouse & draw (Screen, Pointer speed, DRAW button), Pen tablet (Monitor shape), Battery")
+    local LP, LL
+    for _, it in ipairs(layouts) do
+        if it.name == "menu-settings-scon-portrait" then LP = it.L elseif it.name == "menu-settings-scon-landscape" then LL = it.L end
+    end
+    local cp, cl = texts_of(LP, "charge"), texts_of(LL, "charge")
+    chk(#cp.texts == 2 and #cl.texts == 4 and cl.texts[1].t == "On: pause at 80 %," and cl.texts[2].t == "resume at 40 %"
+        and cl.texts[3].t == "Change it in Settings › Device" and cl.texts[4].t == "› Smart charge limit.",
+        "ui: charge lines: one each in portrait; wrapped as in the mockup in landscape")
+    local sp, sl = texts_of(LP, "section:mouse"), texts_of(LL, "section:pen")
+    local op, ol = texts_of(LP, "opt:4:1"), texts_of(LL, "opt:1:1")
+    chk(sp.x == 70 and sp.y == 200 and sl.x == 849 and sl.y == 210 and op.y == 1222 and op.h == 104 and ol.y == 390 and ol.w < 729 / 2,
+        "ui: Settings positions as in the mockup (portrait one column, landscape two)")
     package.loaded.pluginshare = { smartcharge = { api = 2, status = function() return { enabled = true, stop = 80, resume = 40 } end } }
     chk(T.chargeInfo()[1]:find("Install", 1, true) ~= nil, "ui: an API other than 1 counts as missing")
     package.loaded.pluginshare = { smartcharge = { api = 1, status = function() error("boom") end } }
@@ -1068,21 +1139,26 @@ if SCEN == "ui" then
     tap_id("settings")
     chk(M.page == "settings", "menu: Settings")
     d0 = #UI.dirty
-    tap_id("opt:2:2")
+    tap_id("opt:3:2")
     chk(G_reader_settings.data.usbtablet_draw_side == "right", "settings: DRAW side Right saved")
-    local all_row = true
+    -- exactly the DRAW button row's two buttons are refreshed, nothing else
+    local want_rects, got = {}, {}
+    for _, e in ipairs(M.lay.els) do
+        if e.id:match("^opt:3:") then want_rects[#want_rects + 1] = string.format("%d,%d,%d,%d", e.x, e.y, e.w, e.h) end
+    end
     for i = d0 + 1, #UI.dirty do
         local g = UI.dirty[i].region
-        if not g or g.y < 250 + 270 or g.y > 250 + 270 + 80 + 10 then all_row = false end
+        got[#got + 1] = g and string.format("%d,%d,%d,%d", g.x, g.y, g.w, g.h) or "full"
     end
-    chk(all_row and #UI.dirty - d0 == 2, "settings: only that row's buttons are refreshed")
-    tap_id("opt:1:4"); tap_id("opt:3:2"); tap_id("opt:4:2")
+    chk(#want_rects == 2 and table.concat(got, " ") == table.concat(want_rects, " "),
+        "settings: only that row's buttons are refreshed (" .. table.concat(got, " ") .. ")")
+    tap_id("opt:2:4"); tap_id("opt:1:2"); tap_id("opt:4:2")
     chk(G_reader_settings.data.usbtablet_mouse_speed == 200 and G_reader_settings.data.usbtablet_orientation == "landscape"
         and G_reader_settings.data.usbtablet_monitor == "16:10",
         "settings: speed 2x, landscape, 16:10 saved")
     local sel = {}
     for _, e in ipairs(M.lay.els) do if e.inv then sel[e.id] = true end end
-    chk(sel["opt:1:4"] and sel["opt:2:2"] and sel["opt:3:2"] and sel["opt:4:2"], "settings: the chosen options are shown selected")
+    chk(sel["opt:2:4"] and sel["opt:3:2"] and sel["opt:1:2"] and sel["opt:4:2"], "settings: the chosen options are shown selected")
     local opt5, chg = false, nil
     for _, e in ipairs(M.lay.els) do
         if e.id:find("^opt:5:") then opt5 = true end
@@ -1097,7 +1173,7 @@ if SCEN == "ui" then
     for _, e in ipairs(M.lay.els) do if e.id == "charge" then chg = e end end
     chk(chg and chg.texts[1].t:find("80 %", 1, true), "settings: reopened, the line shows Smart charge limit's state (looked up at use)")
     package.loaded.pluginshare = {}
-    tap_id("opt:2:1"); tap_id("opt:3:1"); tap_id("opt:4:1"); tap_id("opt:1:2")
+    tap_id("opt:3:1"); tap_id("opt:1:1"); tap_id("opt:4:1"); tap_id("opt:2:2")
     chk(G_reader_settings.data.usbtablet_draw_side == "left", "settings: back to defaults")
     chk(G_reader_settings.data.usbtablet_charge_limit == nil, "settings: the old usbtablet_charge_limit key is never written")
     tap_id("close"); tap_id("close")

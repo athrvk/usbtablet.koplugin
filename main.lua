@@ -821,16 +821,54 @@ local function modeTile(mode, x, y, w, h, land)
     return tile("tile:" .. mode, x, y, w, h, t[1], land and t[3] or t[2], land)
 end
 
--- the settings rows: key, title, { option labels }, { option values }
+-- the settings rows: key, title, { option labels }, { option values },
+-- current value, { description lines }, section ("mouse" | "pen")
 local function settingRows()
     local speeds, sl = {}, {}
     for i, s in ipairs(MOUSE_SPEEDS) do speeds[i] = s[1]; sl[i] = s[2] end
     return {
-        { "usbtablet_mouse_speed", _("Mouse speed"), sl, speeds, mouseSpeed() },
-        { "usbtablet_draw_side", _("DRAW button side"), { _("Left"), _("Right") }, { "left", "right" }, drawSide() },
-        { "usbtablet_orientation", _("Screen (Mouse & draw)"), { _("Portrait"), _("Landscape") }, { "portrait", "landscape" }, orientation() },
-        { "usbtablet_monitor", _("Monitor shape (Pen tablet)"), { "16:9", "16:10", _("Stretch") }, MONITORS, monitorShape() },
+        { "usbtablet_orientation", _("Screen"), { _("Portrait"), _("Landscape") }, { "portrait", "landscape" }, orientation(),
+          { _("Hold the Kindle upright or sideways.") }, "mouse" },
+        { "usbtablet_mouse_speed", _("Pointer speed"), sl, speeds, mouseSpeed(),
+          { _("How far the pointer moves when you slide.") }, "mouse" },
+        { "usbtablet_draw_side", _("DRAW button"), { _("Left"), _("Right") }, { "left", "right" }, drawSide(),
+          { _("Side for your free hand, in both modes.") }, "mouse" },
+        { "usbtablet_monitor", _("Monitor shape"), { "16:9", "16:10", _("Stretch") }, MONITORS, monitorShape(),
+          { _("Match your monitor so circles stay round."), _("Stretch fills the Kindle but squashes shapes.") }, "pen" },
     }
+end
+
+-- Split a text into lines of about maxw px (the layout cannot measure:
+-- estimated at 0.55 em a character). Breaks after ", " or before " › "
+-- when one fits, else at the last space that fits. Painting still shrinks
+-- a line that turns out too wide (fitText).
+local function wrapText(s, px, maxw)
+    local function len(t) local _, n = t:gsub("[^\128-\191]", ""); return n end
+    local fits = function(t) return len(t) * px * 0.55 <= maxw end
+    local lines = {}
+    while not fits(s) do
+        -- good: the last ", " / " ›" break that fits; even: the break that
+        -- splits the most evenly into two lines that both fit; best: the last
+        -- space that fits
+        local best, good, even, diff
+        for i = 2, #s - 1 do
+            if s:sub(i, i) == " " and fits(s:sub(1, i - 1)) then
+                local prev, rest = s:sub(i - 1, i - 1), s:sub(i + 1)
+                if rest:sub(1, 1) ~= "%" then   -- never "80" / "%"
+                    best = i
+                    if prev == "," or rest:sub(1, 3) == "›" then good = i end
+                    local d = math.abs(len(s:sub(1, i - 1)) - len(rest))
+                    if fits(rest) and (not diff or d < diff) then even, diff = i, d end
+                end
+            end
+        end
+        local cut = good or even or best
+        if not cut then break end
+        lines[#lines + 1] = s:sub(1, cut - 1)
+        s = s:sub(cut + 1)
+    end
+    lines[#lines + 1] = s
+    return lines
 end
 
 local Layout = {}
@@ -845,43 +883,72 @@ function Layout.menu(w, h, page, info)
     E[#E + 1] = { id = "title", x = 70, y = 60, w = w - 300, h = 120, texts = { txt(title, 70, 60, 84, { bold = true, a = "la", maxw = w - 300, maxh = 125 }) } }
     E[#E + 1] = closeButton(w)
     if page == "settings" then
+        -- sections (grey caps header over a rule), then rows: a bold title,
+        -- grey description lines, a row of option buttons
+        -- (usb-tablet/mockups/settings-v2.png)
+        local function section(id, x, y, cw, label)
+            E[#E + 1] = { id = "section:" .. id, x = x, y = y, w = cw, h = 50,
+                          texts = { txt(label, x, y, 38, { bold = true, grey = true, a = "la", maxw = cw, maxh = 57 }) } }
+            E[#E + 1] = rule(x, y + 50, cw)
+            return y + 72
+        end
         local rows = settingRows()
-        for i, r in ipairs(rows) do
-            local x, y, rw, bh, by
-            if land then
-                x, y, rw = 70 + 779 * ((i - 1) % 2), 230 + 300 * math.floor((i - 1) / 2), 729
-                by, bh = y + 70, 120
-            else
-                x, y, rw = 70, 250 + 270 * (i - 1), w - 140
-                by, bh = y + 80, 130
+        local function row(i, x, y, cw)
+            local r = rows[i]
+            local texts = { txt(r[2], x, y, 46, { bold = true, a = "la", maxw = cw, maxh = 69 }) }
+            local yy = y + 58
+            for _, l in ipairs(r[6]) do
+                texts[#texts + 1] = txt(l, x, yy, 36, { grey = true, a = "la", maxw = cw, maxh = 54 })
+                yy = yy + 44
             end
-            E[#E + 1] = { id = "rowtitle:" .. r[1], x = x, y = y, w = rw, h = 70,
-                          texts = { txt(r[2], x + 2, y, 46, { bold = true, a = "la", maxw = rw - 4, maxh = 70 }) } }
+            local by = yy + 6
+            E[#E + 1] = { id = "rowtitle:" .. r[1], x = x, y = y, w = cw, h = by - y, texts = texts }
             local n = #r[3]
-            local bw = (rw - 20 * (n - 1)) / n
+            local bw = (cw - 20 * (n - 1)) / n
             for j = 1, n do
-                local sel = (r[4][j] == r[5])
-                local b = button("opt:" .. i .. ":" .. j, x + (j - 1) * (bw + 20), by, bw, bh, r[3][j], 42, { on = sel })
+                local b = button("opt:" .. i .. ":" .. j, x + (j - 1) * (bw + 20), by, bw, 104, r[3][j], 42, { on = r[4][j] == r[5] })
                 b.row = i
                 E[#E + 1] = b
             end
+            return by + 104 + 30
         end
-        -- the charge limit: read-only, from the Smart charge limit plugin
-        -- (the next row slot; landscape: alone on its row, so full width)
-        local c = info and info.charge
-        if c then
-            local i = #rows + 1
-            local x, y, rw, ly
-            if land then
-                x, y, rw, ly = 70, 230 + 300 * math.floor((i - 1) / 2), w - 140, 70
-            else
-                x, y, rw, ly = 70, 250 + 270 * (i - 1), w - 140, 80
+        local function rowsOf(sec, x, y, cw)
+            for i, r in ipairs(rows) do if r[7] == sec then y = row(i, x, y, cw) end end
+            return y
+        end
+        -- the charge limit: read-only, from the Smart charge limit plugin.
+        -- Its lines are wrapped to the column (landscape: narrow).
+        local function charge(x, y, cw)
+            local c = (info and info.charge) or {}
+            E[#E + 1] = { id = "rowtitle:charge", x = x, y = y, w = cw, h = 66,
+                          texts = { txt(_("Charge limit"), x, y, 46, { bold = true, a = "la", maxw = cw, maxh = 66 }) } }
+            local texts, ly = {}, y + 66
+            local l1 = wrapText(c[1] or "", 42, cw)
+            for _, l in ipairs(l1) do
+                texts[#texts + 1] = txt(l, x, ly, 42, { a = "la", maxw = cw, maxh = 62 })
+                ly = ly + 52
             end
-            E[#E + 1] = { id = "rowtitle:charge", x = x, y = y, w = rw, h = 70,
-                          texts = { txt(_("Charge limit"), x + 2, y, 46, { bold = true, a = "la", maxw = rw - 4, maxh = 70 }) } }
-            local texts = { txt(c[1] or "", x + 2, y + ly, 42, { a = "la", maxw = rw - 4, maxh = 60 }) }
-            if c[2] then texts[2] = txt(c[2], x + 2, y + ly + 60, 38, { grey = true, a = "la", maxw = rw - 4, maxh = 56 }) end
-            E[#E + 1] = { id = "charge", x = x, y = y + ly, w = rw, h = 120, texts = texts }
+            ly = ly + 4 + 6 * (#l1 - 1)
+            local bottom = ly
+            if c[2] then
+                for _, l in ipairs(wrapText(c[2], 36, cw)) do
+                    texts[#texts + 1] = txt(l, x, ly, 36, { grey = true, a = "la", maxw = cw, maxh = 54 })
+                    bottom = ly + 50
+                    ly = ly + 46
+                end
+            end
+            E[#E + 1] = { id = "charge", x = x, y = y + 66, w = cw, h = bottom - y - 66, texts = texts }
+        end
+        if land then
+            local cw = 729
+            rowsOf("mouse", 70, section("mouse", 70, 210, cw, _("MOUSE & DRAW")), cw)
+            local y = rowsOf("pen", 849, section("pen", 849, 210, cw, _("PEN TABLET & ABSOLUTE MOUSE")), cw)
+            charge(849, section("battery", 849, y + 10, cw, _("BATTERY")), cw)
+        else
+            local cw = w - 140
+            local y = rowsOf("mouse", 70, section("mouse", 70, 200, cw, _("MOUSE & DRAW")), cw)
+            y = rowsOf("pen", 70, section("pen", 70, y, cw, _("PEN TABLET & ABSOLUTE MOUSE")), cw)
+            charge(70, section("battery", 70, y, cw, _("BATTERY")), cw)
         end
         return L
     end

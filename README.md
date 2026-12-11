@@ -10,7 +10,7 @@ A [KOReader](https://github.com/koreader/koreader) plugin and a small helper tha
 - **Pen tablet:** Windows sees a pen (Windows Ink). Each spot on the Kindle is a spot on your monitor, in the monitor's shape so nothing is stretched. Slide to aim, hold DRAW to draw. Held sideways. No pressure sensitivity.
 - **Absolute mouse** (under More): the same mapping, but as a mouse, for apps that don't work well with a pen.
 - **One-tap start** with a setup checklist. No terminal or PC commands.
-- **Settings:** mouse speed, DRAW button side, portrait or landscape, monitor shape (16:9, 16:10, stretch), and the state of the separate charge limit plugin.
+- **Settings**, grouped by mode: screen (portrait or landscape), pointer speed, DRAW button side, monitor shape (16:9, 16:10, stretch), and the state of the separate charge limit plugin.
 - **Charge limit:** since v0.5.0 this is the separate [Smart charge limit](https://github.com/athrvk/smartchargelimit.koplugin) plugin. See [Charge limit](#charge-limit).
 - **EXIT** (tap twice), unplugging or the power button ends the session and restores normal USB.
 - Nothing starts at boot and nothing is installed into the system. A reboot returns the Kindle to stock USB.
