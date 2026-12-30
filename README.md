@@ -1,5 +1,7 @@
 # usbtablet.koplugin: use your Kindle as a USB mouse, drawing pad or pen tablet
 
+[![Downloads](https://img.shields.io/github/downloads/athrvk/usbtablet.koplugin/total?label=downloads&color=black)](https://github.com/athrvk/usbtablet.koplugin/releases)
+
 A [KOReader](https://github.com/koreader/koreader) plugin and a small helper that turn a **jailbroken Kindle** into a **USB mouse, drawing pad or pen tablet** for your PC. Tap once on the Kindle, plug in the cable, and Windows sees a standard USB device. **No driver or app is needed on the computer.**
 
 > **Experimental. Read the warnings first.** This swaps the Kindle's USB gadget at runtime. It has been tried on exactly one device. A mistake can reboot your Kindle.
